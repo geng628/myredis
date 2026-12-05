@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.a
+*.so
+
+# Core dumps
+core
+core.*
+vgcore.*
+
+# Python cache (integration tests)
+__pycache__/
+*.py[cod]
+
+# Editors / IDEs / clangd
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+*.swp
+*.swo
+*~
+.DS_Store
