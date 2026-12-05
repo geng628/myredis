@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libgtest-dev python3
+
+      - name: Show toolchain versions
+        run: |
+          ${{ matrix.compiler }} --version
+          pkg-config --modversion gtest_main || true
+          python3 --version
+
+      - name: Build server and CLI (zero warnings)
+        run: make clean && make CXX=${{ matrix.compiler }} EXTRA_CXXFLAGS=-Werror
+
+      - name: Run unit tests (GoogleTest)
+        run: make test CXX=${{ matrix.compiler }} EXTRA_CXXFLAGS=-Werror
+
+      - name: Run ASan + UBSan unit tests and build ASan server
+        run: make asan-test CXX=${{ matrix.compiler }} EXTRA_CXXFLAGS=-Werror
+
+      - name: Run integration tests (normal & ASan)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          scripts=(tests/test_*_integration.py)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "No integration test scripts found under tests/test_*_integration.py"
+            exit 1
+          fi
+          for t in "${scripts[@]}"; do
+            echo "=== Running $t (normal) ==="
+            python3 "$t"
+            echo "=== Running $t (ASan + UBSan) ==="
+            python3 "$t" --server build/myredis-server-asan
+          done

@@ -3,6 +3,7 @@
 > 从零手写的现代 C++17 高性能类 Redis 内存键值存储引擎  
 > A modular, high-performance Redis-like in-memory KV store built from scratch in modern C++17.
 
+[![CI](https://github.com/geng628/myredis/actions/workflows/ci.yml/badge.svg)](https://github.com/geng628/myredis/actions/workflows/ci.yml)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://isocpp.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://www.kernel.org/)
 [![Milestone](https://img.shields.io/badge/Milestone-M1%20Completed-brightgreen.svg)](#roadmap-路线图)

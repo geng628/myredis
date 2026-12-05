@@ -7,7 +7,8 @@
 
 CXX ?= g++
 
-BASE_CXXFLAGS := -std=c++17 -Wall -Wextra -Wpedantic -Isrc
+EXTRA_CXXFLAGS ?=
+BASE_CXXFLAGS := -std=c++17 -Wall -Wextra -Wpedantic -Isrc $(EXTRA_CXXFLAGS)
 CXXFLAGS      ?= -O2 -g
 CXXFLAGS      := $(BASE_CXXFLAGS) $(CXXFLAGS)
 
