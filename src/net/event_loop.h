@@ -19,7 +19,7 @@ namespace myredis {
 // - M2+ 阶段无缝替换为 KV 命令解析与哈希表/ZSet 引擎。
 using RequestHandler = std::function<void(std::string_view request, std::string& response)>;
 
-// 单线程非阻塞 poll() 事件循环（对应原书第 6 章，并加入生产级工程防护）：
+// 单线程非阻塞 poll() 事件循环（对应原书第 6 章）：
 // 1. 忽略 SIGPIPE，避免向已断开的对端写数据时进程被内核终止；
 // 2. 精确按 Conn 状态注册 POLLIN / POLLOUT，严禁空写缓冲时常驻 POLLOUT；
 // 3. 单次读入后循环解包，完整支持 TCP Pipelining；
