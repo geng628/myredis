@@ -1,0 +1,152 @@
+#include "storage/kv_store.hpp"
+
+#include "common/common.hpp"
+
+// ============================================================================
+// Ch.7 - Ch.14 键值存储引擎与命令处理实现区（手写 TODO 骨架）
+//
+// 全书主线演进地图（建议严格按章节顺序迭代，每写完一章即运行对应测试验收）：
+//
+//   [阶段 1 - Ch.7] 基础 KV 服务（do_request_v1）
+//     - 先用 legacy_map_ 实现 get / set / del 三个命令，配合 BinaryProtocol 的 V1 路径跑通端到端。
+//     - 验收：python3 tests/test_redis.py --chapter 7
+//
+//   [阶段 2 - Ch.8] 切换到自研哈希表（HMap db_）
+//     - 废弃 legacy_map_，引入 Entry 节点、LookupKey 临时查找结构与 entry_eq 回调；
+//     - 使用 str_hash + hm_lookup / hm_insert / hm_delete 重写 get / set / del。
+//     - 验收：./build/test_hashtable && python3 tests/test_redis.py --chapter 8
+//
+//   [阶段 3 - Ch.9] TLV 序列化协议与 keys 命令（do_request）
+//     - 切换 BinaryProtocol 到 Ch.9–14 TLV 路径，在 do_request 中使用 out_nil / out_str /
+//       out_int / out_err / out_arr 实现 get / set / del / keys。
+//     - 验收：python3 tests/test_redis.py --chapter 9
+//
+//   [阶段 4 - Ch.11] 有序集合命令（zadd / zrem / zscore / zquery）
+//     - 区分 Entry::type（T_STR vs T_ZSET），类型不匹配时返回 ERR_BAD_TYP；
+//     - 编写严格的字符串转 double（str2dbl，拒绝 NaN/尾部垃圾字符）和转 int64（str2int）；
+//     - 使用 out_begin_arr / out_end_arr 实现 zquery 的动态长度数组输出。
+//     - 验收：./build/test_avl && ./build/test_zset && python3 tests/test_redis.py --chapter 11
+//
+//   [阶段 5 - Ch.13] 键级 TTL 与最小堆过期清理（pexpire / pttl / next_ttl_ms / process_expired_keys）
+//     - 实现 entry_set_ttl(Entry *ent, int64_t ttl_ms)：
+//       * ttl_ms < 0 表示取消 TTL（若 ent->heap_idx != -1 则从 heap_ 中 heap_delete 并重置为 -1）；
+//       * ttl_ms >= 0 表示设置/更新到期时间 now_ms + ttl_ms（调用 heap_upsert 传入 &ent->heap_idx）；
+//     - 关键不变式：销毁任何 Entry 前必须先摘除其 TTL，防止堆内留下悬空 ref 指针导致 UAF！
+//     - 验收：./build/test_heap && python3 tests/test_redis.py --chapter 13
+//
+//   [阶段 6 - Ch.14] 大容器后台异步销毁（entry_del + thread_pool_）
+//     - 构造函数启动线程池（如 4 线程），析构函数优雅停止线程池并释放全部 Entry；
+//     - 封装统一销毁入口 entry_del(Entry *ent)：
+//       1. 同步摘除 TTL：entry_set_ttl(ent, -1)；
+//       2. 判断是否为大容器：ent->type == T_ZSET && hm_size(&ent->zset.hmap) > k_large_container_size；
+//       3. 大容器投递 thread_pool_queue(&thread_pool_, &entry_del_func, ent) 后台释放，
+//          小对象直接在主线程同步销毁（entry_del_sync）。
+//     - 并发安全要点：在投递给线程池之前，Entry 必须已经从 db_ 和 heap_ 彻底摘除，
+//       确保工作线程独占该对象，与主线程完全无数据竞争！
+//     - 验收：./build/test_thread_pool && python3 tests/test_redis.py --chapter 14
+// ============================================================================
+
+KVStore::KVStore() {
+    // [Ch.14 TODO]
+    // 完成第 14 章线程池后，在此启动后台工作线程（例如 4 个线程）：
+    // thread_pool_init(&thread_pool_, 4);
+    (void)thread_pool_;
+}
+
+KVStore::~KVStore() {
+    // [Ch.8 / Ch.13 / Ch.14 TODO - 优雅退出与 ASan 零泄漏]
+    // 1. [Ch.14] 先调用 thread_pool_destroy(&thread_pool_)，等待所有后台异步销毁任务完成；
+    // 2. [Ch.8] 回收 db_ 中残留的所有 Entry 对象，再调用 hm_clear(&db_) 释放桶数组；
+    //    踩坑提醒：不要在 hm_foreach 回调中边遍历边直接 delete 当前节点后让遍历器继续读 next
+    //    （会触发 Use-After-Free），建议先收集所有 Entry* 到临时 vector 后再统一释放，
+    //    若 entry->type == T_ZSET 别忘了先调用 zset_clear(&entry->zset)！
+    // 3. [Ch.13] 清空 heap_.clear()，确保没有悬空引用。
+    (void)db_;
+    (void)heap_;
+    (void)thread_pool_;
+}
+
+void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
+    // [Ch.7 TODO] 使用 legacy_map_ 实现 V1 协议命令：
+    //   - cmd.size() == 2 && cmd[0] == "get"：
+    //     查找 legacy_map_，不存在置 out.status = RES_NX；存在则写入 out.data 并置 RES_OK。
+    //   - cmd.size() == 3 && cmd[0] == "set"：
+    //     写入/覆盖 legacy_map_[cmd[1]] = cmd[2]，置 out.status = RES_OK。
+    //   - cmd.size() == 2 && cmd[0] == "del"：
+    //     从 legacy_map_ 删除 cmd[1]，置 out.status = RES_OK。
+    //   - 其他命令：置 out.status = RES_ERR（未知命令或参数错误）。
+    //
+    // [Ch.8 TODO] 替换为自研渐进式 rehash 哈希表 db_：
+    //   - 定义临时查找键 struct LookupKey { HNode node; std::string key; }; 与回调 entry_eq；
+    //   - 使用 str_hash 计算 hcode，调用 hm_lookup / hm_insert / hm_delete 替代 legacy_map_；
+    //   - 注意：hm_delete 仅将节点从哈希表摘除，摘除后别忘了用 container_of 还原 Entry* 并 delete！
+    (void)cmd;
+    (void)legacy_map_;
+    (void)db_;
+    out.status = RES_ERR;
+}
+
+void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
+    // [Ch.9 TODO] TLV 协议基础命令路由（输出通过 protocol/binary_protocol.hpp 的 out_* 系列函数完成）：
+    //   - get <key>     -> 存在返回 out_str；不存在返回 out_nil；（Ch.11 起非 T_STR 返回 ERR_BAD_TYP）
+    //   - set <key> <v> -> 新增或覆盖字符串值，返回 out_nil；（Ch.11 起若原为非 T_STR 返回 ERR_BAD_TYP）
+    //   - del <key>     -> 删除成功返回 out_int(1)，键不存在返回 out_int(0)
+    //   - keys          -> 先 out_arr(out, hm_size(&db_))，再通过 hm_foreach 遍历输出所有 key（out_str）
+    //   - 其他未知命令   -> out_err(out, ERR_UNKNOWN, "unknown command.")
+    //
+    // [Ch.11 TODO] 有序集合（ZSet）命令路由：
+    //   - zadd <key> <score> <name>
+    //     校验浮点 score 合法性（非法返回 ERR_BAD_ARG）；键不存在时自动创建 T_ZSET；
+    //     若键存在但类型不是 T_ZSET 返回 ERR_BAD_TYP；返回 out_int(added ? 1 : 0)。
+    //   - zrem <key> <name>
+    //     键不存在返回 out_int(0)；类型冲突返回 ERR_BAD_TYP；查到成员则 zset_delete 并返回 out_int(1)。
+    //   - zscore <key> <name>
+    //     键或成员不存在返回 out_nil；类型冲突返回 ERR_BAD_TYP；命中返回 out_dbl(out, znode->score)。
+    //   - zquery <key> <score> <name> <offset> <limit>
+    //     解析 score(double)、offset(int64)、limit(int64)；键不存在返回空数组 out_arr(out, 0)；
+    //     类型冲突返回 ERR_BAD_TYP；先 zset_seekge 再 znode_offset 定位起点，
+    //     使用 out_begin_arr / out_end_arr 循环输出至多 limit 对 [STR(name), DBL(score)]
+    //     （注意：out_end_arr 传入的 n 是数组中 TLV 元素总数，即成员数的 2 倍！）。
+    //
+    // [Ch.13 TODO] 键级 TTL 命令路由：
+    //   - pexpire <key> <ttl_ms>
+    //     校验 int64 ttl_ms；键不存在返回 out_int(0)；存在则更新 TTL（entry_set_ttl）并返回 out_int(1)。
+    //   - pttl <key>
+    //     键不存在返回 out_int(-2)；存在但无 TTL（heap_idx == -1）返回 out_int(-1)；
+    //     有 TTL 则计算剩余毫秒数（若已到期返回 0，不要返回负数）并 out_int 输出。
+    //
+    // [Ch.14 TODO] 大容器异步销毁联动：
+    //   - 将 del 与 TTL 过期删除统一收敛到 entry_del(Entry *ent)，超过 k_large_container_size 的
+    //     ZSet 自动投递给 thread_pool_ 后台释放。
+    (void)cmd;
+    (void)out;
+    (void)db_;
+    (void)heap_;
+    (void)thread_pool_;
+}
+
+int32_t KVStore::next_ttl_ms(uint64_t now_ms) const {
+    // [Ch.13 TODO]
+    // 1. 若 heap_.empty()，说明当前没有任何带 TTL 的键，返回 -1（告知 poll 无需因 TTL 唤醒）；
+    // 2. 查看堆顶最早到期时间 next = heap_[0].val：
+    //    - 若 next <= now_ms，说明已有键到期，返回 0（立即唤醒处理）；
+    //    - 否则返回剩余毫秒数 static_cast<int32_t>(next - now_ms)
+    //      （边界提醒：若 next - now_ms 超过 INT32_MAX，可截断为 INT32_MAX 防止符号溢出）。
+    (void)now_ms;
+    (void)heap_;
+    return -1;
+}
+
+void KVStore::process_expired_keys(uint64_t now_ms) {
+    // [Ch.13 TODO]
+    // 循环检查最小堆堆顶并清理已到期键：
+    // 1. 设置单轮处理上限（例如 k_max_works = 2000），避免大量键同时过期时饿死正常客户端请求；
+    // 2. 当 !heap_.empty() && heap_[0].val <= now_ms && nworks < k_max_works 时循环：
+    //    - 通过 container_of(heap_[0].ref, Entry, heap_idx) 反推出宿主 Entry*；
+    //    - 先从主哈希表 db_ 中摘除该节点（hm_delete，可构造按指针相等的回调或按 key 比较）；
+    //    - 再销毁该 Entry（[Ch.13] 从 heap_ 删除并释放；[Ch.14] 调用统一入口 entry_del 支持大键异步释放）；
+    //    - nworks++。
+    // 踩坑提醒：从 db_ 摘除与从 heap_ 摘除的顺序务必保证不会残留悬空引用，且绝对不能重复释放同一 Entry！
+    (void)now_ms;
+    (void)heap_;
+}
