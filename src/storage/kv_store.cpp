@@ -80,10 +80,24 @@ void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
     //   - 定义临时查找键 struct LookupKey { HNode node; std::string key; }; 与回调 entry_eq；
     //   - 使用 str_hash 计算 hcode，调用 hm_lookup / hm_insert / hm_delete 替代 legacy_map_；
     //   - 注意：hm_delete 仅将节点从哈希表摘除，摘除后别忘了用 container_of 还原 Entry* 并 delete！
-    (void)cmd;
-    (void)legacy_map_;
-    (void)db_;
-    out.status = RES_ERR;
+    if (cmd.size() == 2 && cmd[0] == "get") {
+        auto it = legacy_map_.find(cmd[1]);
+        if (it == legacy_map_.end()) {
+            out.status = RES_NX;
+            return;
+        }
+        const std::string &val = it->second;
+        out.data.assign(val.begin(),val.end());
+        out.status = RES_OK;
+    }else if (cmd.size() == 3 && cmd[0] == "set") {
+        legacy_map_[cmd[1]] = cmd[2];
+        out.status = RES_OK;
+    }else if (cmd.size() == 2 && cmd[0] == "del") {
+        legacy_map_.erase(cmd[1]);
+        out.status = RES_OK;
+    }else {
+        out.status = RES_ERR;
+    }
 }
 
 void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {

@@ -10,7 +10,7 @@
 // 请求反序列化（Ch.7 手写区）
 // ============================================================================
 
-int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out) {
+int32_t parse_req(const uint8_t *data, const size_t size, std::vector<std::string> &out) {
     // [Ch.7 TODO] 解析请求二进制载荷：[nstr: u32][len1: u32][str1]...[lenN: u32][strN]
     //
     // 实现要点与边界检查：
@@ -21,10 +21,39 @@ int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &ou
     //      - 将长度为 len 的字节串追加到 out（注意不能按 C 字符串 '\0' 截断，需支持二进制安全）；
     //   4. 循环结束后必须检查是否恰好消费完全部字节（cur == end），若有冗余尾部字节则返回 -1；
     //   5. 全部合法则返回 0。
-    (void)data;
-    (void)size;
-    (void)out;
-    return -1;
+    out.clear();
+    auto *cur = data;
+    auto *end = data + size;
+    uint32_t count = 0;
+    if (end - cur < 4) {
+        return -1;
+    }
+    std::memcpy(&count, cur, sizeof(uint32_t));
+    cur += sizeof(uint32_t);
+    if (count > k_max_args) {
+        return -1;
+    }
+    uint32_t len = 0;
+    while (out.size() < count) {
+        if (end - cur < 4) {
+            return -1;
+        }
+        std::memcpy(&len, cur, sizeof(uint32_t));
+        cur += sizeof(uint32_t);
+        if (static_cast<size_t>(end - cur) < len) {
+            return -1;
+        }
+        std::string st(len, '\0');
+        if (len > 0) {
+            std::memcpy(st.data(), cur, len);
+        }
+        cur += len;
+        out.push_back(std::move(st));
+    }
+    if (cur != end) {
+        return -1;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -38,8 +67,12 @@ void make_response(const Response &resp, Buffer &out) {
     //   1. 计算 outer_len = 4 + resp.data.size()（其中 4 为 status 字段字节数）；
     //   2. 使用 buf_append_u32 依次写入 outer_len 和 resp.status；
     //   3. 若 resp.data 非空，使用 buf_append 追加 resp.data 的全部字节。
-    (void)resp;
-    (void)out;
+    const auto outer_len = static_cast<uint32_t>(sizeof(resp.status) + resp.data.size());
+    buf_append_u32(out, outer_len);
+    buf_append_u32(out, resp.status);
+    if (!resp.data.empty()) {
+        buf_append(out, resp.data.data(), resp.data.size());
+    }
 }
 
 // ============================================================================
@@ -173,8 +206,9 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
 
     const uint8_t *request = incoming.data() + 4;
 
+    /*
     // ------------------------------------------------------------------------
-    // 【当前激活：Ch.6 Echo 回显模式】
+    // 【已停用：Ch.6 Echo 回显模式】
     // 将收到的完整帧原样回显为 [len: u32][payload: len bytes]，
     // 用于验证非阻塞事件循环、半包重组、Pipelining 粘包、大包分片与多客户端并发。
     // 注意：仅当 len > 0 时追加载荷体，优雅兼容 0 字节空消息回显。
@@ -184,13 +218,11 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
     if (len > 0) {
         buf_append(outgoing, request, len);
     }
+    */
 
-    /*
     // ------------------------------------------------------------------------
-    // 【Ch.7 - Ch.8 切换入口：V1 键值命令协议】
-    // 当你完成 parse_req()、make_response() 以及 KVStore::do_request_v1() 后：
-    // 1. 注释掉上方 Ch.6 Echo 代码块；
-    // 2. 取消本段注释并重新编译，即可运行 Ch.7 / Ch.8 测试！
+    // 【当前激活：Ch.7 - Ch.8 V1 键值命令协议】
+    // payload 解析为命令 -> KVStore::do_request_v1 执行 -> 编码为 [status][data] 响应。
     // ------------------------------------------------------------------------
     std::vector<std::string> cmd;
     if (parse_req(request, len, cmd) < 0) {
@@ -200,7 +232,6 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
     Response resp;
     store.do_request_v1(cmd, resp);
     make_response(resp, outgoing);
-    */
 
     /*
     // ------------------------------------------------------------------------
