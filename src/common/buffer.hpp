@@ -26,12 +26,12 @@
 using Buffer = std::vector<uint8_t>;
 
 // 向缓冲区尾部追加 len 字节原始二进制数据
-inline void buf_append(Buffer &buf, const uint8_t *data, size_t len) {
+inline void buf_append(Buffer &buf, const uint8_t *data, const size_t len) {
     buf.insert(buf.end(), data, data + len);
 }
 
 // 从缓冲区头部消费（移除）前 n 字节；调用方必须保证 n <= buf.size()
-inline void buf_consume(Buffer &buf, size_t n) {
+inline void buf_consume(Buffer &buf, const size_t n) {
     assert(n <= buf.size());
     buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
 }
@@ -45,18 +45,18 @@ inline void buf_consume(Buffer &buf, size_t n) {
 //     因此直接按内存字节拷贝即可与教程二进制协议及 Python struct.pack("<I") 严格对齐。
 // ============================================================================
 
-inline void buf_append_u8(Buffer &buf, uint8_t data) {
+inline void buf_append_u8(Buffer &buf, const uint8_t data) {
     buf.push_back(data);
 }
 
-inline void buf_append_u32(Buffer &buf, uint32_t data) {
+inline void buf_append_u32(Buffer &buf, const uint32_t data) {
     buf_append(buf, reinterpret_cast<const uint8_t *>(&data), sizeof(data));
 }
 
-inline void buf_append_i64(Buffer &buf, int64_t data) {
+inline void buf_append_i64(Buffer &buf, const int64_t data) {
     buf_append(buf, reinterpret_cast<const uint8_t *>(&data), sizeof(data));
 }
 
-inline void buf_append_dbl(Buffer &buf, double data) {
+inline void buf_append_dbl(Buffer &buf, const double data) {
     buf_append(buf, reinterpret_cast<const uint8_t *>(&data), sizeof(data));
 }

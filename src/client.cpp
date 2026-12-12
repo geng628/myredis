@@ -46,7 +46,7 @@ enum class ClientMode {
 //   同时禁用拷贝构造与赋值，防止两个对象持有同一 fd 导致重复关闭（double-close）。
 struct ScopedFd {
     int fd = -1;
-    explicit ScopedFd(int f) : fd(f) {}
+    explicit ScopedFd(const int f) : fd(f) {}
     ~ScopedFd() {
         if (fd >= 0) {
             ::close(fd);
@@ -97,7 +97,7 @@ bool parse_u64(const char *str, uint64_t &out) {
 //   1. TCP 是字节流协议，数据包可能被拆分成多个分段到达，单次 read() 可能只返回部分字节（短读）；
 //   2. 阻塞中的 read() 可能被系统信号打断并返回 -1 且 errno == EINTR，此时并非真正出错，必须重试；
 //   3. 只有当 read() 返回 0 时才表示对端关闭连接（EOF），此时提前返回失败。
-int read_full(int fd, uint8_t *buf, size_t n) {
+int read_full(const int fd, uint8_t *buf, const size_t n) {
     size_t offset = 0;
     while (offset < n) {
         const ssize_t rv = ::read(fd, buf + offset, n - offset);
@@ -120,7 +120,7 @@ int read_full(int fd, uint8_t *buf, size_t n) {
 // 向阻塞 TCP socket 精确写入全部 n 字节（Ch.4 核心基础函数）。
 // 当发送缓冲区剩余空间不足 n 字节时，单次 write() 只会写入一部分（短写）；
 // 同样需要循环推进 offset 并忽略 EINTR，直到所有字节全部交给内核发送缓冲。
-int write_all(int fd, const uint8_t *buf, size_t n) {
+int write_all(const int fd, const uint8_t *buf, const size_t n) {
     size_t offset = 0;
     while (offset < n) {
         const ssize_t rv = ::write(fd, buf + offset, n - offset);
@@ -174,7 +174,7 @@ int connect_server(const std::string &host, uint16_t port) {
 }
 
 // 安全打印二进制字节串（支持任意二进制数据与 '\0'，不可见字节按 \xHH 转义避免弄乱终端）
-void print_bytes_escaped(const uint8_t *data, size_t len) {
+void print_bytes_escaped(const uint8_t *data, const size_t len) {
     for (size_t i = 0; i < len; ++i) {
         const unsigned char ch = data[i];
         if (ch >= 0x20 && ch <= 0x7E) {
@@ -196,7 +196,7 @@ void print_bytes_escaped(const uint8_t *data, size_t len) {
 //   | outer_len:u32 | nstr: u32 | len1:u32 | str1... | ... | lenN:u32 | strN... |
 //   +---------------+-----------+----------+---------+-----+----------+---------+
 //   |<-- 4 字节头 ->|<-------------------- outer_len 字节载荷 ----------------->|
-bool send_cmd_request(int fd, const std::vector<std::string> &cmd) {
+bool send_cmd_request(const int fd, const std::vector<std::string> &cmd) {
     size_t payload_len = 4; // nstr 字段本身占 4 字节
     for (const std::string &s : cmd) {
         if (s.size() > k_max_msg || payload_len + 4 + s.size() > k_max_msg) {
