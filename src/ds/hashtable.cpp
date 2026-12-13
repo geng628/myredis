@@ -1,5 +1,8 @@
 #include "ds/hashtable.hpp"
 
+#include <cassert> // assert
+#include <cstdlib> // calloc, free
+
 // ============================================================================
 // Ch.8 渐进式 Rehash 哈希表实现区（手写 TODO 骨架）
 //
@@ -41,6 +44,95 @@
 //   cmake --build build && ./build/test_hashtable
 //   python3 tests/test_redis.py --chapter 8
 // ============================================================================
+namespace {
+
+constexpr size_t k_max_load_factor = 8;   // 负载因子阈值：newer.size >= 桶数 * 8 时触发扩容
+constexpr size_t k_rehashing_work = 128;  // 每次操作最多搬迁的节点数
+
+// ---------------------------------------------------------------------------
+// 单表操作（h_*）
+// ---------------------------------------------------------------------------
+
+void h_init(HTab *htab, size_t size) {
+    assert(size > 0 && ((size-1)&size) == 0);
+    htab->tab = static_cast<HNode **>(calloc(size, sizeof(HNode *)));
+    htab->mask = size - 1;
+    htab->size = 0;
+}
+
+void h_insert(HTab *htab, HNode *node) {
+    // TODO: 头插法插入 tab[node->hcode & mask]，size++
+    size_t pos = node->hcode & htab->mask;
+    HNode *next = htab->tab[pos];
+    node->next = next;
+    htab->tab[pos] = node;
+    htab->size++;
+}
+
+HNode **h_lookup(HTab *htab, HNode *key, bool (*eq)(HNode *, HNode *)) {
+    // TODO: 返回指向目标节点的“前驱指针字段”的地址；tab 为空或未找到返回 nullptr
+    if (!htab->tab) {
+        return nullptr;
+    }
+    size_t pos = key->hcode & htab->mask;
+    HNode **from = &htab->tab[pos];
+    for (HNode *cur; (cur = *from) != nullptr; from = &cur->next) {
+        if (cur->hcode == key->hcode && eq(cur, key)) {
+            return from;
+        }
+    }
+    return nullptr;
+}
+
+HNode *h_detach(HTab *htab, HNode **from) {
+    // TODO: 把 *from 指向的节点从链表摘下，size--，返回该节点
+    HNode *node = *from;
+    *from = node->next;
+    htab->size--;
+    return node;
+}
+
+// ---------------------------------------------------------------------------
+// 双表协调（渐进式 rehash）
+// ---------------------------------------------------------------------------
+
+void hm_trigger_rehashing(HMap *hmap) {
+    // TODO: assert(older.tab == nullptr)；older = newer；newer 以 2 倍容量 h_init；migrate_pos = 0
+    assert(hmap->older.tab == nullptr);
+    hmap->older = hmap->newer;
+    h_init(&hmap->newer, (hmap->newer.mask + 1) * 2);
+    hmap->migrate_pos = 0;
+}
+
+void hm_help_rehashing(HMap *hmap) {
+    // TODO: 从 older 的 migrate_pos 开始，最多搬 k_rehashing_work 个节点到 newer；
+    //       older.size == 0 时 free(older.tab) 并重置 older = HTab{}
+    size_t nwork = 0;
+    while (nwork < k_rehashing_work && hmap->older.size > 0) {
+        HNode **from = &hmap->older.tab[hmap->migrate_pos];
+        if (!*from) {
+            hmap->migrate_pos++;
+            continue;
+        }
+        h_insert(&hmap->newer, h_detach(&hmap->older, from));
+        nwork++;
+    }
+    if (hmap->older.size == 0 && hmap->older.tab) {
+        free(hmap->older.tab);
+        hmap->older = HTab{};
+    }
+}
+bool h_foreach(HTab *htab, bool (*f)(HNode *, void *), void *arg) {
+    for (size_t i = 0; htab->tab && i <= htab->mask; i++) {
+        for (HNode *node = htab->tab[i]; node; node = node->next) {
+            if (!f(node,arg)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+} // namespace
 
 HNode *hm_lookup(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *)) {
     // [Ch.8 TODO]
@@ -48,10 +140,12 @@ HNode *hm_lookup(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *)) {
     // 2. 先在 hmap->newer 中查找（h_lookup）；
     // 3. 若未命中，再去 hmap->older 中查找；
     // 4. 若二级指针 from 非空，返回 *from，否则返回 nullptr。
-    (void)hmap;
-    (void)key;
-    (void)eq;
-    return nullptr;
+    hm_help_rehashing(hmap);
+    HNode **from = h_lookup(&hmap->newer, key, eq);
+    if (!from) {
+        from = h_lookup(&hmap->older, key, eq);
+    }
+    return from ? *from : nullptr;
 }
 
 void hm_insert(HMap *hmap, HNode *node) {
@@ -62,8 +156,17 @@ void hm_insert(HMap *hmap, HNode *node) {
     //    （newer.size >= (newer.mask + 1) * k_max_load_factor），达到则触发 hm_trigger_rehashing；
     // 4. 调用 hm_help_rehashing(hmap) 推进迁移。
     // 踩坑提醒：注意不要在已有 older 未迁完时再次触发扩容，否则会丢失 older 的数据！
-    (void)hmap;
-    (void)node;
+    if (!hmap->newer.tab) {
+        h_init(&hmap->newer, 4);
+    }
+    h_insert(&hmap->newer, node);
+    if (!hmap->older.tab) {
+        const size_t threshold = (hmap->newer.mask + 1) * k_max_load_factor;
+        if (hmap->newer.size >= threshold) {
+            hm_trigger_rehashing(hmap);
+        }
+    }
+    hm_help_rehashing(hmap);
 }
 
 HNode *hm_delete(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *)) {
@@ -73,9 +176,13 @@ HNode *hm_delete(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *)) {
     // 3. 否则在 older 中查找，若命中则调用 h_detach(&hmap->older, from) 并返回被摘除节点；
     // 4. 两张表均未找到则返回 nullptr。
     // 注意：仅摘除链表节点，不要在此处 free/delete 宿主对象！
-    (void)hmap;
-    (void)key;
-    (void)eq;
+    hm_help_rehashing(hmap);
+    if (HNode **from = h_lookup(&hmap->newer, key, eq)) {
+        return h_detach(&hmap->newer, from);
+    }
+    if (HNode **from = h_lookup(&hmap->older, key, eq)) {
+        return h_detach(&hmap->older, from);
+    }
     return nullptr;
 }
 
@@ -83,14 +190,15 @@ void hm_clear(HMap *hmap) {
     // [Ch.8 TODO]
     // 1. 分别 free(hmap->newer.tab) 与 free(hmap->older.tab)（free(nullptr) 是安全的）；
     // 2. 重置 *hmap = HMap{}，避免悬空指针与重复释放。
-    (void)hmap;
+    free(hmap->newer.tab);
+    free(hmap->older.tab);
+    *hmap = HMap{};
 }
 
 size_t hm_size(const HMap *hmap) {
     // [Ch.8 TODO]
     // 返回 newer 与 older 两张表的总元素个数：hmap->newer.size + hmap->older.size。
-    (void)hmap;
-    return 0;
+    return hmap->newer.size + hmap->older.size;
 }
 
 void hm_foreach(HMap *hmap, bool (*f)(HNode *, void *), void *arg) {
@@ -99,7 +207,5 @@ void hm_foreach(HMap *hmap, bool (*f)(HNode *, void *), void *arg) {
     // 2. 对每个桶链表中的每个节点调用 f(node, arg)；
     // 3. 若回调返回 false，立即中止全部遍历（注意：newer 中提前停止时不要再遍历 older）；
     // 4. 边界提醒：当某张表的 tab == nullptr 或 size == 0 时直接跳过，避免空指针解引用。
-    (void)hmap;
-    (void)f;
-    (void)arg;
+    h_foreach(&hmap->newer, f, arg) && h_foreach(&hmap->older, f, arg);
 }

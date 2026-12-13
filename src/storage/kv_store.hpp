@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -73,9 +72,6 @@ public:
     void process_expired_keys(uint64_t now_ms);
 
 private:
-    // Ch.7 临时过渡占位容器（完成 Ch.8 哈希表后可完全迁移至 db_）
-    std::map<std::string, std::string> legacy_map_;
-
     // Ch.8 主键值索引（渐进式 rehash 哈希表）
     HMap db_;
 

@@ -46,6 +46,41 @@
 //     - 验收：./build/test_thread_pool && python3 tests/test_redis.py --chapter 14
 // ============================================================================
 
+namespace {
+
+// 查找用的临时键：只带 HNode 与 key，比构造完整 Entry（含 ZSet 等）轻量
+struct LookupKey {
+    HNode node;
+    std::string key;
+};
+
+uint64_t key_hash(const std::string &s) {
+    return str_hash(reinterpret_cast<const uint8_t *>(s.data()), s.size());
+}
+
+LookupKey make_lookup_key(const std::string &key) {
+    LookupKey lk;
+    lk.key = key;
+    lk.node.hcode = key_hash(key);
+    return lk;
+}
+
+// 哈希表比较回调：node 是表中的 Entry，key 是调用方传入的 LookupKey
+bool entry_eq(HNode *node, HNode *key) {
+    const Entry *ent = container_of(node, Entry, node);
+    const LookupKey *lk = container_of(key, LookupKey, node);
+    return ent->key == lk->key;
+}
+
+// hm_foreach 回调：把所有 Entry* 收集到 vector 中
+bool collect_entry(HNode *node, void *arg) {
+    auto *entries = static_cast<std::vector<Entry *> *>(arg);
+    entries->push_back(container_of(node, Entry, node));
+    return true;
+}
+
+} // namespace
+
 KVStore::KVStore() {
     // [Ch.14 TODO]
     // 完成第 14 章线程池后，在此启动后台工作线程（例如 4 个线程）：
@@ -61,7 +96,16 @@ KVStore::~KVStore() {
     //    （会触发 Use-After-Free），建议先收集所有 Entry* 到临时 vector 后再统一释放，
     //    若 entry->type == T_ZSET 别忘了先调用 zset_clear(&entry->zset)！
     // 3. [Ch.13] 清空 heap_.clear()，确保没有悬空引用。
-    (void)db_;
+
+    // [Ch.8] 先收集再统一释放，避免边遍历边 delete 导致 UAF
+    std::vector<Entry *> entries;
+    entries.reserve(hm_size(&db_));
+    hm_foreach(&db_, &collect_entry, &entries);
+    for (Entry *ent : entries) {
+        delete ent;
+    }
+    hm_clear(&db_);
+
     (void)heap_;
     (void)thread_pool_;
 }
@@ -81,21 +125,35 @@ void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
     //   - 使用 str_hash 计算 hcode，调用 hm_lookup / hm_insert / hm_delete 替代 legacy_map_；
     //   - 注意：hm_delete 仅将节点从哈希表摘除，摘除后别忘了用 container_of 还原 Entry* 并 delete！
     if (cmd.size() == 2 && cmd[0] == "get") {
-        auto it = legacy_map_.find(cmd[1]);
-        if (it == legacy_map_.end()) {
+        LookupKey lk = make_lookup_key(cmd[1]);
+        HNode *node = hm_lookup(&db_, &lk.node, &entry_eq);
+        if (!node) {
             out.status = RES_NX;
             return;
         }
-        const std::string &val = it->second;
-        out.data.assign(val.begin(),val.end());
+        const std::string &val = container_of(node, Entry, node)->str;
+        out.data.assign(val.begin(), val.end());
         out.status = RES_OK;
-    }else if (cmd.size() == 3 && cmd[0] == "set") {
-        legacy_map_[cmd[1]] = cmd[2];
+    } else if (cmd.size() == 3 && cmd[0] == "set") {
+        LookupKey lk = make_lookup_key(cmd[1]);
+        if (HNode *node = hm_lookup(&db_, &lk.node, &entry_eq)) {
+            container_of(node, Entry, node)->str = cmd[2];  // 已存在：覆盖 value
+        } else {
+            Entry *ent = new Entry();                         // 不存在：新建 Entry 并插入
+            ent->key = cmd[1];
+            ent->node.hcode = lk.node.hcode;
+            ent->type = T_STR;
+            ent->str = cmd[2];
+            hm_insert(&db_, &ent->node);
+        }
         out.status = RES_OK;
-    }else if (cmd.size() == 2 && cmd[0] == "del") {
-        legacy_map_.erase(cmd[1]);
+    } else if (cmd.size() == 2 && cmd[0] == "del") {
+        LookupKey lk = make_lookup_key(cmd[1]);
+        if (HNode *node = hm_delete(&db_, &lk.node, &entry_eq)) {
+            delete container_of(node, Entry, node);           // hm_delete 只摘节点，内存由这里释放
+        }
         out.status = RES_OK;
-    }else {
+    } else {
         out.status = RES_ERR;
     }
 }
