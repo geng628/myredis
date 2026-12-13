@@ -79,6 +79,14 @@ bool collect_entry(HNode *node, void *arg) {
     return true;
 }
 
+// hm_foreach 回调：用于 keys 命令，将每个节点的 key 序列化写入响应 Buffer
+bool cb_keys(HNode *node, void *arg) {
+    Buffer &out = *static_cast<Buffer *>(arg);
+    const std::string &key = container_of(node, Entry, node)->key;
+    out_str(out, key);
+    return true;
+}
+
 } // namespace
 
 KVStore::KVStore() {
@@ -190,9 +198,42 @@ void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
     // [Ch.14 TODO] 大容器异步销毁联动：
     //   - 将 del 与 TTL 过期删除统一收敛到 entry_del(Entry *ent)，超过 k_large_container_size 的
     //     ZSet 自动投递给 thread_pool_ 后台释放。
-    (void)cmd;
-    (void)out;
-    (void)db_;
+    if (cmd.size() == 2 && cmd[0] == "get") {
+        LookupKey lk = make_lookup_key(cmd[1]);
+        HNode *node = hm_lookup(&db_, &lk.node, &entry_eq);
+        if (!node) {
+            out_nil(out);
+            return;
+        }
+        out_str(out, container_of(node, Entry, node)->str);
+    } else if (cmd.size() == 3 && cmd[0] == "set") {
+        LookupKey lk = make_lookup_key(cmd[1]);
+        if (HNode *node = hm_lookup(&db_, &lk.node, &entry_eq)) {
+            container_of(node, Entry, node)->str = cmd[2];
+        } else {
+            Entry *ent = new Entry();
+            ent->key = cmd[1];
+            ent->node.hcode = lk.node.hcode;
+            ent->type = T_STR;
+            ent->str = cmd[2];
+            hm_insert(&db_, &ent->node);
+        }
+        out_nil(out);
+    } else if (cmd.size() == 2 && cmd[0] == "del") {
+        LookupKey lk = make_lookup_key(cmd[1]);
+        if (HNode *node = hm_delete(&db_, &lk.node, &entry_eq)) {
+            delete container_of(node, Entry, node);
+            out_int(out, 1);
+        } else {
+            out_int(out, 0);
+        }
+    } else if (cmd.size() == 1 && cmd[0] == "keys") {
+        out_arr(out, static_cast<uint32_t>(hm_size(&db_)));
+        hm_foreach(&db_, &cb_keys, &out);
+    } else {
+        out_err(out, ERR_UNKNOWN, "unknown command.");
+    }
+
     (void)heap_;
     (void)thread_pool_;
 }

@@ -81,47 +81,51 @@ void make_response(const Response &resp, Buffer &out) {
 
 void out_nil(Buffer &out) {
     // [Ch.9 TODO] 写入 TAG_NIL（仅 1 字节）
-    (void)out;
+    buf_append_u8(out, TAG_NIL);
 }
 
 void out_str(Buffer &out, const char *s, size_t size) {
     // [Ch.9 TODO] 写入 TAG_STR：[TAG_STR: u8][size: u32][bytes: size]
     // 注意：size 可能为 0（空字符串），追加字节前注意处理空指针/零长度情况。
-    (void)out;
-    (void)s;
-    (void)size;
+    buf_append_u8(out, TAG_STR);
+    buf_append_u32(out, static_cast<uint32_t>(size));
+    if (size > 0) {
+        buf_append(out, reinterpret_cast<const uint8_t *>(s), size);
+    }
 }
 
 void out_str(Buffer &out, const std::string &s) {
     // [Ch.9 TODO] 复用 out_str(out, s.data(), s.size())
-    (void)out;
-    (void)s;
+    out_str(out, s.data(), s.size());
 }
 
 void out_int(Buffer &out, int64_t val) {
     // [Ch.9 TODO] 写入 TAG_INT：[TAG_INT: u8][val: i64]（小端序）
-    (void)out;
-    (void)val;
+    buf_append_u8(out, TAG_INT);
+    buf_append_i64(out, val);
 }
 
 void out_dbl(Buffer &out, double val) {
     // [Ch.9 TODO] 写入 TAG_DBL：[TAG_DBL: u8][val: f64]（IEEE 754 8 字节）
-    (void)out;
-    (void)val;
+    buf_append_u8(out, TAG_DBL);
+    buf_append_dbl(out, val);
 }
 
 void out_err(Buffer &out, uint32_t code, const std::string &msg) {
     // [Ch.9 TODO] 写入 TAG_ERR：[TAG_ERR: u8][code: u32][msg.size(): u32][msg bytes]
-    (void)out;
-    (void)code;
-    (void)msg;
+    buf_append_u8(out, TAG_ERR);
+    buf_append_u32(out, code);
+    buf_append_u32(out, static_cast<uint32_t>(msg.size()));
+    if (!msg.empty()) {
+        buf_append(out, reinterpret_cast<const uint8_t *>(msg.data()), msg.size());
+    }
 }
 
 void out_arr(Buffer &out, uint32_t n) {
     // [Ch.9 TODO] 写入定长数组头：[TAG_ARR: u8][n: u32]
     // 随后由调用方连续写出 n 个元素。
-    (void)out;
-    (void)n;
+    buf_append_u8(out, TAG_ARR);
+    buf_append_u32(out, n);
 }
 
 size_t out_begin_arr(Buffer &out) {
@@ -144,16 +148,14 @@ void response_begin(Buffer &out, size_t *header) {
     // [Ch.9 TODO] 为外层 4 字节响应长度预留占位空间：
     //   1. 记录当前 out.size() 到 *header（同样必须存偏移量而非指针）；
     //   2. 向 out 追加 4 字节占位值 0（buf_append_u32(out, 0)）。
-    (void)out;
-    (void)header;
+    *header = out.size();
+    buf_append_u32(out, 0);
 }
 
 size_t response_size(const Buffer &out, size_t header) {
     // [Ch.9 TODO] 返回本次响应的载荷字节数（不含外层 4 字节长度头本身）：
     // 即 out.size() - header - 4。
-    (void)out;
-    (void)header;
-    return 0;
+    return out.size() - header - 4;
 }
 
 void response_end(Buffer &out, size_t header) {
@@ -164,8 +166,14 @@ void response_end(Buffer &out, size_t header) {
     //      - 调用 out_err(out, ERR_TOO_BIG, "response is too big.") 改写为错误响应；
     //      - 重新计算 msg_size = response_size(out, header)；
     //   3. 将 uint32_t(msg_size) 通过 std::memcpy 回填到 &out[header]。
-    (void)out;
-    (void)header;
+    size_t msg_size = response_size(out, header);
+    if (msg_size > k_max_msg) {
+        out.resize(header + 4);
+        out_err(out, ERR_TOO_BIG, "response is too big.");
+        msg_size = response_size(out, header);
+    }
+    const auto len = static_cast<uint32_t>(msg_size);
+    std::memcpy(&out[header], &len, 4);
 }
 
 // ============================================================================
@@ -220,8 +228,9 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
     }
     */
 
+    /*
     // ------------------------------------------------------------------------
-    // 【当前激活：Ch.7 - Ch.8 V1 键值命令协议】
+    // 【已停用：Ch.7 - Ch.8 V1 键值命令协议】
     // payload 解析为命令 -> KVStore::do_request_v1 执行 -> 编码为 [status][data] 响应。
     // ------------------------------------------------------------------------
     std::vector<std::string> cmd;
@@ -232,13 +241,11 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
     Response resp;
     store.do_request_v1(cmd, resp);
     make_response(resp, outgoing);
+    */
 
-    /*
     // ------------------------------------------------------------------------
-    // 【Ch.9 - Ch.14 切换入口：完整 TLV 协议】
-    // 当你完成 out_* / response_begin / response_end 与 KVStore::do_request() 后：
-    // 1. 注释掉上方 Ch.6（或 Ch.7-8）代码块；
-    // 2. 取消本段注释并重新编译，即可运行 Ch.9 - Ch.14 全部测试！
+    // 【当前激活：Ch.9 - Ch.14 完整 TLV 协议】
+    // payload 解析为命令 -> response_begin -> KVStore::do_request -> response_end。
     // ------------------------------------------------------------------------
     std::vector<std::string> cmd;
     if (parse_req(request, len, cmd) < 0) {
@@ -249,7 +256,6 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
     response_begin(outgoing, &header_pos);
     store.do_request(cmd, outgoing);
     response_end(outgoing, header_pos);
-    */
 
     // 4. 从输入缓冲区移除已处理的完整帧，返回 kContinue 以继续处理后续粘包/Pipelining
     buf_consume(incoming, frame_size);
