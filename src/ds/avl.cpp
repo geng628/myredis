@@ -1,5 +1,8 @@
 #include "ds/avl.hpp"
 
+#include <algorithm> // std::max
+#include <cassert>   // assert
+
 // ============================================================================
 // Ch.10 - Ch.11 侵入式 AVL 树实现区（手写 TODO 骨架）
 //
@@ -32,58 +35,166 @@
 //   cmake --build build && ./build/test_avl
 // ============================================================================
 
+namespace {
+
+void avl_update(AVLNode *node) {
+    node->height = 1 + std::max(avl_height(node->left), avl_height(node->right));
+    node->cnt = 1 + avl_cnt(node->left) + avl_cnt(node->right);
+}
+
+AVLNode *rot_left(AVLNode *node) {
+    AVLNode *parent = node->parent;
+    AVLNode *new_node = node->right;
+    AVLNode *inner = new_node->left;
+    // node <-> inner
+    node->right = inner;
+    if (inner) {
+        inner->parent = node;
+    }
+    // parent <- new_node
+    new_node->parent = parent;
+    // new_node <-> node
+    new_node->left = node;
+    node->parent = new_node;
+    // 自底向上刷新元信息（旧根在下，新根在上）
+    avl_update(node);
+    avl_update(new_node);
+    return new_node;
+}
+
+AVLNode *rot_right(AVLNode *node) {
+    AVLNode *parent = node->parent;
+    AVLNode *new_node = node->left;
+    AVLNode *inner = new_node->right;
+    // node <-> inner
+    node->left = inner;
+    if (inner) {
+        inner->parent = node;
+    }
+    // parent <- new_node
+    new_node->parent = parent;
+    // new_node <-> node
+    new_node->right = node;
+    node->parent = new_node;
+    // 自底向上刷新元信息（旧根在下，新根在上）
+    avl_update(node);
+    avl_update(new_node);
+    return new_node;
+}
+
+// 左子树比右子树高 2：处理 LL / LR 失衡
+AVLNode *avl_fix_left(AVLNode *node) {
+    if (avl_height(node->left->left) < avl_height(node->left->right)) {
+        node->left = rot_left(node->left);
+    }
+    return rot_right(node);
+}
+
+// 右子树比左子树高 2：处理 RR / RL 失衡
+AVLNode *avl_fix_right(AVLNode *node) {
+    if (avl_height(node->right->right) < avl_height(node->right->left)) {
+        node->right = rot_right(node->right);
+    }
+    return rot_left(node);
+}
+
+// 辅助删除最多只有 1 个子节点的节点
+AVLNode *avl_del_easy(AVLNode *node) {
+    assert(!node->left || !node->right);
+    AVLNode *child = node->left ? node->left : node->right;
+    AVLNode *parent = node->parent;
+    if (child) {
+        child->parent = parent;
+    }
+    if (!parent) {
+        return child; // 删掉的是根节点
+    }
+    AVLNode **from = (parent->left == node) ? &parent->left : &parent->right;
+    *from = child;
+    return avl_fix(parent);
+}
+
+} // namespace
+
 AVLNode *avl_fix(AVLNode *node) {
-    // [Ch.10 TODO]
-    // 沿着 parent 链循环向上回溯直到根节点：
-    // 1. 先保存原父节点 parent = node->parent，以及指向“父节点中指向当前节点的指针字段”
-    //    （from = &parent->left 或 &parent->right，若 parent == nullptr 则无）；
-    // 2. 调用 avl_update(node) 更新当前节点的 height 与 cnt；
-    // 3. 计算左右子树高度 l = avl_height(node->left), r = avl_height(node->right)：
-    //    - 若 l == r + 2：node = avl_fix_left(node);
-    //    - 若 l + 2 == r：node = avl_fix_right(node);
-    // 4. 若 parent == nullptr，说明已经到达整棵树的新根，直接返回 node；
-    // 5. 否则把可能变化后的 node 写回 *from，并令 node = parent 继续向上回溯。
-    // 面试原理点：插入引发失衡最多只需一次单/双旋即可恢复整棵树高度，但删除引发失衡可能沿着
-    // 祖先链触发多次旋转，因此 avl_fix 必须一路回溯至根节点（同时顺带刷新所有祖先的 cnt）。
-    (void)node;
-    return nullptr;
+    while (true) {
+        AVLNode **from = &node; // 若无父节点，旋转结果写回局部变量 node 作为新根
+        AVLNode *parent = node->parent;
+        if (parent) {
+            from = (parent->left == node) ? &parent->left : &parent->right;
+        }
+        avl_update(node);
+        const uint32_t l = avl_height(node->left);
+        const uint32_t r = avl_height(node->right);
+        if (l == r + 2) {
+            *from = avl_fix_left(node);
+        } else if (l + 2 == r) {
+            *from = avl_fix_right(node);
+        }
+        if (!parent) {
+            return *from;
+        }
+        node = parent;
+    }
 }
 
 AVLNode *avl_del(AVLNode *node) {
-    // [Ch.10 TODO]
-    // 情况 1（简单情况）：node 至少有一侧子树为空（0 或 1 个子节点）
-    //   - 取出唯一可能非空的孩子 child = node->left ? node->left : node->right；
-    //   - 若 child != nullptr，将其 parent 指向 node->parent；
-    //   - 若 node->parent == nullptr（删除的是树根），直接返回 child；
-    //   - 否则将 node->parent 中指向 node 的分支改为 child，并调用 avl_fix(node->parent) 返回新根。
-    //
-    // 情况 2（双子节点）：node->left != nullptr && node->right != nullptr
-    //   - 在右子树中一路向左寻找中序后继 victim（其必满足 victim->left == nullptr）；
-    //   - 先对 victim 执行简单删除（得到更新后的局部/全局树根 root）；
-    //   - 用 victim 顶替 node 的原位置：接管 node->left、node->right、node->parent、height、cnt，
-    //     并同步修正左/右孩子的 parent 指针指向 victim，以及原父节点对应分支指向 victim；
-    //   - 踩坑提醒：如果 node 原本是根节点（node->parent == nullptr），顶替后整棵树的新根是 victim，
-    //     而不是前面删 victim 时返回的旧 root！
-    (void)node;
-    return nullptr;
+    // 情况 1：最多只有 1 个子节点
+    if (!node->left || !node->right) {
+        return avl_del_easy(node);
+    }
+    // 情况 2：双子节点 —— 找到右子树最左节点（中序后继）顶替 node
+    AVLNode *victim = node->right;
+    while (victim->left) {
+        victim = victim->left;
+    }
+    // 先摘除 victim 并恢复平衡（可能同时更新/旋转了 node）
+    AVLNode *root = avl_del_easy(victim);
+    // 用 victim 接管 node 的位置与元信息
+    *victim = *node;
+    if (victim->left) {
+        victim->left->parent = victim;
+    }
+    if (victim->right) {
+        victim->right->parent = victim;
+    }
+    // 修正父节点（或整棵树根）指向 victim
+    AVLNode **from = &root;
+    AVLNode *parent = node->parent;
+    if (parent) {
+        from = (parent->left == node) ? &parent->left : &parent->right;
+    }
+    *from = victim;
+    return root;
 }
 
 AVLNode *avl_offset(AVLNode *node, int64_t offset) {
-    // [Ch.11 TODO]
-    // 利用增强字段 cnt 在 O(log N) 时间内完成按中序排名的双向偏移查找：
-    // 1. 维护当前节点相对起点的偏移 pos = 0，循环直到 pos == offset：
-    //    - 若目标落在右子树内（pos < offset 且 pos + (int64_t)avl_cnt(node->right) >= offset）：
-    //      进入 node->right，并更新 pos += (int64_t)avl_cnt(node->right->left) + 1；
-    //    - 若目标落在左子树内（pos > offset 且 pos - (int64_t)avl_cnt(node->left) <= offset）：
-    //      进入 node->left，并更新 pos -= (int64_t)avl_cnt(node->left->right) + 1；
-    //    - 否则目标在当前子树之外，向上爬升至 parent = node->parent：
-    //      * 若 parent == nullptr，说明偏移量越界，返回 nullptr；
-    //      * 若 node == parent->right，说明回到更小的父节点，pos -= (int64_t)avl_cnt(node->left) + 1；
-    //      * 否则（node == parent->left），说明回到更大的父节点，pos += (int64_t)avl_cnt(node->right) + 1；
-    //      * 令 node = parent 继续循环。
-    // 2. 循环结束时返回 node。
-    // 踩坑提醒：avl_cnt() 返回 uint32_t，做减法与有符号数比较前务必先转为 int64_t，防止无符号下溢！
-    (void)node;
-    (void)offset;
-    return nullptr;
+    if (!node) {
+        return nullptr;
+    }
+    int64_t pos = 0; // 当前节点相对于起点的排名偏移
+    while (offset != pos) {
+        if (pos < offset && pos + static_cast<int64_t>(avl_cnt(node->right)) >= offset) {
+            // 目标在右子树内
+            node = node->right;
+            pos += static_cast<int64_t>(avl_cnt(node->left)) + 1;
+        } else if (pos > offset && pos - static_cast<int64_t>(avl_cnt(node->left)) <= offset) {
+            // 目标在左子树内
+            node = node->left;
+            pos -= static_cast<int64_t>(avl_cnt(node->right)) + 1;
+        } else {
+            // 目标不在当前子树内，向上爬升至父节点
+            AVLNode *parent = node->parent;
+            if (!parent) {
+                return nullptr; // 越界
+            }
+            if (parent->right == node) {
+                pos -= static_cast<int64_t>(avl_cnt(node->left)) + 1;
+            } else {
+                pos += static_cast<int64_t>(avl_cnt(node->right)) + 1;
+            }
+            node = parent;
+        }
+    }
+    return node;
 }
