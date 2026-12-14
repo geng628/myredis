@@ -1,5 +1,12 @@
 #include "ds/zset.hpp"
 
+#include <algorithm> // std::min
+#include <cassert>   // assert
+#include <cstdlib>   // malloc, free
+#include <cstring>   // memcpy, memcmp
+
+#include "common/common.hpp"
+
 // ============================================================================
 // Ch.11 有序集合实现区（手写 TODO 骨架）
 //
@@ -35,69 +42,153 @@
 //   python3 tests/test_redis.py --chapter 11
 // ============================================================================
 
+namespace {
+
+// 一次性分配变长节点：使用 sizeof(ZNode) + len 确保对象至少满足 sizeof(ZNode) 大小
+ZNode *znode_new(const char *name, size_t len, double score) {
+    auto *node = static_cast<ZNode *>(std::malloc(sizeof(ZNode) + len));
+    assert(node != nullptr);
+    avl_init(&node->tree);
+    node->hmap.next = nullptr;
+    node->hmap.hcode = str_hash(reinterpret_cast<const uint8_t *>(name), len);
+    node->score = score;
+    node->len = len;
+    if (len > 0) {
+        std::memcpy(node->name, name, len);
+    }
+    return node;
+}
+
+void znode_del(ZNode *node) {
+    std::free(node);
+}
+
+// 栈上临时哈希查找键，避免查找/删除时构造完整 ZNode
+struct HKey {
+    HNode node;
+    const char *name = nullptr;
+    size_t len = 0;
+};
+
+bool hcmp(HNode *node, HNode *key) {
+    const ZNode *znode = container_of(node, ZNode, hmap);
+    const HKey *hkey = container_of(key, HKey, node);
+    if (znode->len != hkey->len) {
+        return false;
+    }
+    return znode->len == 0 || std::memcmp(znode->name, hkey->name, znode->len) == 0;
+}
+
+// 全序比较：先比较 score，同分时按字节序比较 name（前缀相同时短者在前）
+bool zless(AVLNode *lhs, double score, const char *name, size_t len) {
+    const ZNode *zl = container_of(lhs, ZNode, tree);
+    if (zl->score != score) {
+        return zl->score < score;
+    }
+    const size_t min_len = std::min(zl->len, len);
+    const int rv = (min_len > 0) ? std::memcmp(zl->name, name, min_len) : 0;
+    if (rv != 0) {
+        return rv < 0;
+    }
+    return zl->len < len;
+}
+
+bool zless(AVLNode *lhs, AVLNode *rhs) {
+    const ZNode *zr = container_of(rhs, ZNode, tree);
+    return zless(lhs, zr->score, zr->name, zr->len);
+}
+
+void tree_insert(ZSet *zset, ZNode *node) {
+    AVLNode *parent = nullptr;
+    AVLNode **from = &zset->root;
+    while (*from) {
+        parent = *from;
+        from = zless(&node->tree, parent) ? &parent->left : &parent->right;
+    }
+    *from = &node->tree;
+    node->tree.parent = parent;
+    zset->root = avl_fix(&node->tree);
+}
+
+// 更新已有节点的分数：仅在 AVL 树中摘除重插，HMap 键为 name 无需改动
+void zset_update(ZSet *zset, ZNode *node, double score) {
+    if (node->score == score) {
+        return;
+    }
+    zset->root = avl_del(&node->tree);
+    avl_init(&node->tree);
+    node->score = score;
+    tree_insert(zset, node);
+}
+
+// 后序遍历释放整棵 AVL 树中的所有 ZNode，避免 UAF
+void tree_dispose(AVLNode *node) {
+    if (!node) {
+        return;
+    }
+    tree_dispose(node->left);
+    tree_dispose(node->right);
+    znode_del(container_of(node, ZNode, tree));
+}
+
+} // namespace
+
 bool zset_insert(ZSet *zset, const char *name, size_t len, double score) {
-    // [Ch.11 TODO]
-    // 1. 先调用 zset_lookup(zset, name, len) 判断成员是否已存在；
-    // 2. 若已存在：调用 zset_update 更新分数，返回 false（表示更新而非新增）；
-    // 3. 若不存在：分配新 ZNode，同时插入 zset->hmap（hm_insert）与 AVL 树（tree_insert），
-    //    返回 true（表示新增成功）。
-    (void)zset;
-    (void)name;
-    (void)len;
-    (void)score;
-    return false;
+    if (ZNode *node = zset_lookup(zset, name, len)) {
+        zset_update(zset, node, score);
+        return false;
+    }
+    ZNode *node = znode_new(name, len, score);
+    hm_insert(&zset->hmap, &node->hmap);
+    tree_insert(zset, node);
+    return true;
 }
 
 ZNode *zset_lookup(ZSet *zset, const char *name, size_t len) {
-    // [Ch.11 TODO]
-    // 1. 若 zset->root == nullptr，直接返回 nullptr；
-    // 2. 在栈上构造临时查找键 HKey（计算 str_hash），调用 hm_lookup(&zset->hmap, &key.node, &hcmp)；
-    // 3. 命中后使用 container_of(found, ZNode, hmap) 返回对应 ZNode *，未命中返回 nullptr。
-    (void)zset;
-    (void)name;
-    (void)len;
-    return nullptr;
+    if (!zset->root) {
+        return nullptr;
+    }
+    HKey key;
+    key.node.hcode = str_hash(reinterpret_cast<const uint8_t *>(name), len);
+    key.name = name;
+    key.len = len;
+    HNode *found = hm_lookup(&zset->hmap, &key.node, &hcmp);
+    return found ? container_of(found, ZNode, hmap) : nullptr;
 }
 
 void zset_delete(ZSet *zset, ZNode *node) {
-    // [Ch.11 TODO]
-    // 双索引必须严格保持一致：
-    // 1. 从 zset->hmap 中摘除该节点（hm_delete）；
-    // 2. 从 AVL 树中摘除该节点：zset->root = avl_del(&node->tree)；
-    // 3. 释放 node 内存（znode_del / free）。
-    // 踩坑提醒：先完成两个索引的摘除再释放 node，切勿在 free(node) 后再读取 node->name 或 node->tree！
-    (void)zset;
-    (void)node;
+    // 先从双索引（HMap + AVL）摘除，再释放内存
+    HKey key;
+    key.node.hcode = node->hmap.hcode;
+    key.name = node->name;
+    key.len = node->len;
+    HNode *found = hm_delete(&zset->hmap, &key.node, &hcmp);
+    assert(found == &node->hmap);
+
+    zset->root = avl_del(&node->tree);
+    znode_del(node);
 }
 
 ZNode *zset_seekge(ZSet *zset, double score, const char *name, size_t len) {
-    // [Ch.11 TODO]
-    // 在 AVL 树中二分查找首个 >= (score, name) 的最小节点（lower_bound 语义）：
-    // 1. 从 cur = zset->root 出发，维护候选答案 found = nullptr；
-    // 2. 若 cur < (score, name)（利用 zless 判断），则当前节点及其左子树均太小，走右子树 cur = cur->right；
-    // 3. 否则 cur >= (score, name)，记录候选 found = cur，再向左子树 cur = cur->left 尝试寻找更小的合格节点；
-    // 4. 遍历结束后，若 found != nullptr 则用 container_of(found, ZNode, tree) 返回，否则返回 nullptr。
-    (void)zset;
-    (void)score;
-    (void)name;
-    (void)len;
-    return nullptr;
+    AVLNode *found = nullptr;
+    for (AVLNode *node = zset->root; node;) {
+        if (zless(node, score, name, len)) {
+            node = node->right;
+        } else {
+            found = node;
+            node = node->left;
+        }
+    }
+    return found ? container_of(found, ZNode, tree) : nullptr;
 }
 
 ZNode *znode_offset(ZNode *node, int64_t offset) {
-    // [Ch.11 TODO]
-    // 1. 若 node == nullptr 直接返回 nullptr；
-    // 2. 调用 AVLNode *tnode = avl_offset(&node->tree, offset)；
-    // 3. 若 tnode != nullptr 则通过 container_of(tnode, ZNode, tree) 返回 ZNode *，否则返回 nullptr。
-    (void)node;
-    (void)offset;
-    return nullptr;
+    AVLNode *tnode = node ? avl_offset(&node->tree, offset) : nullptr;
+    return tnode ? container_of(tnode, ZNode, tree) : nullptr;
 }
 
 void zset_clear(ZSet *zset) {
-    // [Ch.11 TODO]
-    // 1. 调用 hm_clear(&zset->hmap) 释放哈希表桶数组；
-    // 2. 后序遍历整棵 AVL 树（tree_dispose），释放每一个 ZNode（先递归清理左右子树，最后释放自身，防止 UAF）；
-    // 3. 将 zset->root 置为 nullptr。
-    (void)zset;
+    hm_clear(&zset->hmap);
+    tree_dispose(zset->root);
+    zset->root = nullptr;
 }

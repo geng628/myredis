@@ -1,5 +1,6 @@
 #include "protocol/binary_protocol.hpp"
 
+#include <cassert>
 #include <cstdio>
 #include <cstring>
 
@@ -129,19 +130,15 @@ void out_arr(Buffer &out, uint32_t n) {
 }
 
 size_t out_begin_arr(Buffer &out) {
-    // [Ch.11 TODO] 写入不定长数组头占位：[TAG_ARR: u8][0: u32]
-    // 返回“元素个数 n 占位处”在 out 中的字节偏移（ctx），供 out_end_arr 回填。
-    // 提示：必须返回索引偏移量而不是指针，因为后续追加元素可能触发 std::vector 扩容重分配。
-    (void)out;
-    return 0;
+    buf_append_u8(out, TAG_ARR);
+    buf_append_u32(out, 0);
+    return out.size() - 4; // 元素个数 n 占位处的字节偏移（不可存指针，防 vector 扩容失效）
 }
 
 void out_end_arr(Buffer &out, size_t ctx, uint32_t n) {
-    // [Ch.11 TODO] 校验 out[ctx - 1] == TAG_ARR，并将实际元素个数 n（小端 u32）
-    // 通过 std::memcpy 回填到 &out[ctx]。
-    (void)out;
-    (void)ctx;
-    (void)n;
+    assert(ctx >= 1 && ctx + 4 <= out.size());
+    assert(out[ctx - 1] == TAG_ARR);
+    std::memcpy(&out[ctx], &n, 4);
 }
 
 void response_begin(Buffer &out, size_t *header) {
