@@ -118,10 +118,24 @@ void entry_set_ttl(std::vector<HeapItem> &heap, Entry *ent, int64_t ttl_ms) {
     }
 }
 
-// 统一销毁入口（Ch.13）：销毁任何 Entry 前必须先从 TTL 最小堆摘除，防止残留悬空 ref 指针
-void entry_del(std::vector<HeapItem> &heap, Entry *ent) {
+// 后台工作线程回调：在锁外同步释放独占所有权的大容器 Entry
+void entry_del_func(void *arg) {
+    entry_del_sync(static_cast<Entry *>(arg));
+}
+
+// 统一销毁入口（Ch.13 + Ch.14）：
+//   1. 先同步摘除 TTL 最小堆节点（配合调用方先从 db_ 摘除，彻底切断主线程共享引用）；
+//   2. 超过 k_large_container_size 的大 ZSet 投递给后台线程池异步释放，避免阻塞事件循环；
+//   3. 其余小对象直接在主线程同步销毁。
+void entry_del(std::vector<HeapItem> &heap, ThreadPool &tp, Entry *ent) {
     entry_set_ttl(heap, ent, -1);
-    entry_del_sync(ent);
+    const bool is_large =
+        ent->type == T_ZSET && hm_size(&ent->zset.hmap) > k_large_container_size;
+    if (is_large) {
+        thread_pool_queue(&tp, &entry_del_func, ent);
+    } else {
+        entry_del_sync(ent);
+    }
 }
 
 // 严格解析浮点数：拒绝空串、尾部垃圾字符与 NaN
@@ -203,10 +217,14 @@ void do_set(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
     out_nil(out);
 }
 
-void do_del(HMap &db, std::vector<HeapItem> &heap, const std::vector<std::string> &cmd, Buffer &out) {
+void do_del(HMap &db,
+            std::vector<HeapItem> &heap,
+            ThreadPool &tp,
+            const std::vector<std::string> &cmd,
+            Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     if (HNode *node = hm_delete(&db, &lk.node, &entry_eq)) {
-        entry_del(heap, container_of(node, Entry, node));
+        entry_del(heap, tp, container_of(node, Entry, node));
         out_int(out, 1);
     } else {
         out_int(out, 0);
@@ -356,25 +374,17 @@ void do_ttl(HMap &db, const std::vector<HeapItem> &heap, const std::vector<std::
 } // namespace
 
 KVStore::KVStore() {
-    // [Ch.14 TODO]
-    // 完成第 14 章线程池后，在此启动后台工作线程（例如 4 个线程）：
-    // thread_pool_init(&thread_pool_, 4);
-    (void)thread_pool_;
+    thread_pool_init(&thread_pool_, 4);
 }
 
 KVStore::~KVStore() {
-    // [Ch.8 / Ch.13 / Ch.14 TODO - 优雅退出与 ASan 零泄漏]
-    // 1. [Ch.14] 先调用 thread_pool_destroy(&thread_pool_)，等待所有后台异步销毁任务完成；
-    // 2. [Ch.8] 回收 db_ 中残留的所有 Entry 对象，再调用 hm_clear(&db_) 释放桶数组；
-    //    踩坑提醒：不要在 hm_foreach 回调中边遍历边直接 delete 当前节点后让遍历器继续读 next
-    //    （会触发 Use-After-Free），建议先收集所有 Entry* 到临时 vector 后再统一释放，
-    //    若 entry->type == T_ZSET 别忘了先调用 zset_clear(&entry->zset)！
-    // 3. [Ch.13] 清空 heap_.clear()，确保没有悬空引用。
+    // 1. [Ch.14] 先优雅停止线程池，等待所有在途的大容器异步释放任务执行完毕
+    thread_pool_destroy(&thread_pool_);
 
-    // [Ch.13] 先清空最小堆，确保释放 Entry 期间不会残留悬空 ref
+    // 2. [Ch.13] 清空最小堆，确保释放剩余 Entry 期间不会残留悬空 ref
     heap_.clear();
 
-    // [Ch.8] 先收集再统一释放，避免边遍历边 delete 导致 UAF
+    // 3. [Ch.8] 先收集再统一释放，避免边遍历边 delete 导致 UAF
     std::vector<Entry *> entries;
     entries.reserve(hm_size(&db_));
     hm_foreach(&db_, &collect_entry, &entries);
@@ -382,8 +392,6 @@ KVStore::~KVStore() {
         entry_del_sync(ent);
     }
     hm_clear(&db_);
-
-    (void)thread_pool_;
 }
 
 void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
@@ -426,7 +434,7 @@ void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
     } else if (cmd.size() == 2 && cmd[0] == "del") {
         LookupKey lk = make_lookup_key(cmd[1]);
         if (HNode *node = hm_delete(&db_, &lk.node, &entry_eq)) {
-            entry_del(heap_, container_of(node, Entry, node));
+            entry_del(heap_, thread_pool_, container_of(node, Entry, node));
         }
         out.status = RES_OK;
     } else {
@@ -471,7 +479,7 @@ void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
     } else if (cmd.size() == 3 && cmd[0] == "set") {
         do_set(db_, cmd, out);
     } else if (cmd.size() == 2 && cmd[0] == "del") {
-        do_del(db_, heap_, cmd, out);
+        do_del(db_, heap_, thread_pool_, cmd, out);
     } else if (cmd.size() == 1 && cmd[0] == "keys") {
         do_keys(db_, out);
     } else if (cmd.size() == 4 && cmd[0] == "zadd") {
@@ -489,8 +497,6 @@ void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
     } else {
         out_err(out, ERR_UNKNOWN, "unknown command.");
     }
-
-    (void)thread_pool_;
 }
 
 int32_t KVStore::next_ttl_ms(uint64_t now_ms) const {
@@ -516,7 +522,7 @@ void KVStore::process_expired_keys(uint64_t now_ms) {
         HNode *node = hm_delete(&db_, &ent->node, &hnode_same);
         assert(node == &ent->node);
         (void)node;
-        entry_del(heap_, ent);
+        entry_del(heap_, thread_pool_, ent);
         ++nworks;
     }
 }
