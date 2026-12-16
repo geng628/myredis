@@ -1,8 +1,10 @@
 #include "storage/kv_store.hpp"
 
-#include <cerrno>  // errno, ERANGE
-#include <cmath>   // std::isnan
-#include <cstdlib> // std::strtod, std::strtoll
+#include <cassert>  // assert
+#include <cerrno>   // errno, ERANGE
+#include <climits>  // INT32_MAX
+#include <cmath>    // std::isnan
+#include <cstdlib>  // std::strtod, std::strtoll
 
 #include "common/common.hpp"
 
@@ -91,12 +93,35 @@ bool cb_keys(HNode *node, void *arg) {
     return true;
 }
 
+// 按节点指针自身判等（供 TTL 过期清理直接按已知 Entry::node 摘除，免去重新比较字符串）
+bool hnode_same(HNode *lhs, HNode *rhs) {
+    return lhs == rhs;
+}
+
 // 同步释放单个 Entry（若为 ZSet 需先清空双索引与全部 ZNode）
 void entry_del_sync(Entry *ent) {
     if (ent->type == T_ZSET) {
         zset_clear(&ent->zset);
     }
     delete ent;
+}
+
+// 设置或取消单个键的 TTL（ttl_ms < 0 表示取消；>= 0 表示更新为 now_ms + ttl_ms）
+void entry_set_ttl(std::vector<HeapItem> &heap, Entry *ent, int64_t ttl_ms) {
+    if (ttl_ms < 0 && ent->heap_idx != static_cast<size_t>(-1)) {
+        heap_delete(heap, ent->heap_idx);
+        ent->heap_idx = static_cast<size_t>(-1);
+    } else if (ttl_ms >= 0) {
+        const uint64_t expire_at = get_monotonic_msec() + static_cast<uint64_t>(ttl_ms);
+        const HeapItem item{expire_at, &ent->heap_idx};
+        heap_upsert(heap, ent->heap_idx, item);
+    }
+}
+
+// 统一销毁入口（Ch.13）：销毁任何 Entry 前必须先从 TTL 最小堆摘除，防止残留悬空 ref 指针
+void entry_del(std::vector<HeapItem> &heap, Entry *ent) {
+    entry_set_ttl(heap, ent, -1);
+    entry_del_sync(ent);
 }
 
 // 严格解析浮点数：拒绝空串、尾部垃圾字符与 NaN
@@ -178,10 +203,10 @@ void do_set(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
     out_nil(out);
 }
 
-void do_del(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_del(HMap &db, std::vector<HeapItem> &heap, const std::vector<std::string> &cmd, Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     if (HNode *node = hm_delete(&db, &lk.node, &entry_eq)) {
-        entry_del_sync(container_of(node, Entry, node));
+        entry_del(heap, container_of(node, Entry, node));
         out_int(out, 1);
     } else {
         out_int(out, 0);
@@ -294,6 +319,40 @@ void do_zquery(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
     out_end_arr(out, ctx, n);
 }
 
+// pexpire <key> <ttl_ms>
+void do_expire(HMap &db, std::vector<HeapItem> &heap, const std::vector<std::string> &cmd, Buffer &out) {
+    int64_t ttl_ms = 0;
+    if (!str2int(cmd[2], ttl_ms)) {
+        out_err(out, ERR_BAD_ARG, "expect int64.");
+        return;
+    }
+    LookupKey lk = make_lookup_key(cmd[1]);
+    HNode *node = hm_lookup(&db, &lk.node, &entry_eq);
+    if (node) {
+        Entry *ent = container_of(node, Entry, node);
+        entry_set_ttl(heap, ent, ttl_ms);
+    }
+    out_int(out, node ? 1 : 0);
+}
+
+// pttl <key>
+void do_ttl(HMap &db, const std::vector<HeapItem> &heap, const std::vector<std::string> &cmd, Buffer &out) {
+    LookupKey lk = make_lookup_key(cmd[1]);
+    HNode *node = hm_lookup(&db, &lk.node, &entry_eq);
+    if (!node) {
+        out_int(out, -2); // 键不存在
+        return;
+    }
+    const Entry *ent = container_of(node, Entry, node);
+    if (ent->heap_idx == static_cast<size_t>(-1)) {
+        out_int(out, -1); // 存在但未设置过期时间
+        return;
+    }
+    const uint64_t expire_at = heap[ent->heap_idx].val;
+    const uint64_t now_ms = get_monotonic_msec();
+    out_int(out, expire_at > now_ms ? static_cast<int64_t>(expire_at - now_ms) : 0);
+}
+
 } // namespace
 
 KVStore::KVStore() {
@@ -312,6 +371,9 @@ KVStore::~KVStore() {
     //    若 entry->type == T_ZSET 别忘了先调用 zset_clear(&entry->zset)！
     // 3. [Ch.13] 清空 heap_.clear()，确保没有悬空引用。
 
+    // [Ch.13] 先清空最小堆，确保释放 Entry 期间不会残留悬空 ref
+    heap_.clear();
+
     // [Ch.8] 先收集再统一释放，避免边遍历边 delete 导致 UAF
     std::vector<Entry *> entries;
     entries.reserve(hm_size(&db_));
@@ -321,7 +383,6 @@ KVStore::~KVStore() {
     }
     hm_clear(&db_);
 
-    (void)heap_;
     (void)thread_pool_;
 }
 
@@ -365,7 +426,7 @@ void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
     } else if (cmd.size() == 2 && cmd[0] == "del") {
         LookupKey lk = make_lookup_key(cmd[1]);
         if (HNode *node = hm_delete(&db_, &lk.node, &entry_eq)) {
-            delete container_of(node, Entry, node);           // hm_delete 只摘节点，内存由这里释放
+            entry_del(heap_, container_of(node, Entry, node));
         }
         out.status = RES_OK;
     } else {
@@ -410,7 +471,7 @@ void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
     } else if (cmd.size() == 3 && cmd[0] == "set") {
         do_set(db_, cmd, out);
     } else if (cmd.size() == 2 && cmd[0] == "del") {
-        do_del(db_, cmd, out);
+        do_del(db_, heap_, cmd, out);
     } else if (cmd.size() == 1 && cmd[0] == "keys") {
         do_keys(db_, out);
     } else if (cmd.size() == 4 && cmd[0] == "zadd") {
@@ -421,36 +482,41 @@ void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
         do_zscore(db_, cmd, out);
     } else if (cmd.size() == 6 && cmd[0] == "zquery") {
         do_zquery(db_, cmd, out);
+    } else if (cmd.size() == 3 && cmd[0] == "pexpire") {
+        do_expire(db_, heap_, cmd, out);
+    } else if (cmd.size() == 2 && cmd[0] == "pttl") {
+        do_ttl(db_, heap_, cmd, out);
     } else {
         out_err(out, ERR_UNKNOWN, "unknown command.");
     }
 
-    (void)heap_;
     (void)thread_pool_;
 }
 
 int32_t KVStore::next_ttl_ms(uint64_t now_ms) const {
-    // [Ch.13 TODO]
-    // 1. 若 heap_.empty()，说明当前没有任何带 TTL 的键，返回 -1（告知 poll 无需因 TTL 唤醒）；
-    // 2. 查看堆顶最早到期时间 next = heap_[0].val：
-    //    - 若 next <= now_ms，说明已有键到期，返回 0（立即唤醒处理）；
-    //    - 否则返回剩余毫秒数 static_cast<int32_t>(next - now_ms)
-    //      （边界提醒：若 next - now_ms 超过 INT32_MAX，可截断为 INT32_MAX 防止符号溢出）。
-    (void)now_ms;
-    (void)heap_;
-    return -1;
+    if (heap_.empty()) {
+        return -1;
+    }
+    const uint64_t next_ms = heap_[0].val;
+    if (next_ms <= now_ms) {
+        return 0;
+    }
+    const uint64_t diff = next_ms - now_ms;
+    return diff > static_cast<uint64_t>(INT32_MAX)
+               ? INT32_MAX
+               : static_cast<int32_t>(diff);
 }
 
 void KVStore::process_expired_keys(uint64_t now_ms) {
-    // [Ch.13 TODO]
-    // 循环检查最小堆堆顶并清理已到期键：
-    // 1. 设置单轮处理上限（例如 k_max_works = 2000），避免大量键同时过期时饿死正常客户端请求；
-    // 2. 当 !heap_.empty() && heap_[0].val <= now_ms && nworks < k_max_works 时循环：
-    //    - 通过 container_of(heap_[0].ref, Entry, heap_idx) 反推出宿主 Entry*；
-    //    - 先从主哈希表 db_ 中摘除该节点（hm_delete，可构造按指针相等的回调或按 key 比较）；
-    //    - 再销毁该 Entry（[Ch.13] 从 heap_ 删除并释放；[Ch.14] 调用统一入口 entry_del 支持大键异步释放）；
-    //    - nworks++。
-    // 踩坑提醒：从 db_ 摘除与从 heap_ 摘除的顺序务必保证不会残留悬空引用，且绝对不能重复释放同一 Entry！
-    (void)now_ms;
-    (void)heap_;
+    // 单轮工作量上限：防止海量键同时到期时长时间阻塞单线程事件循环
+    constexpr size_t k_max_works = 2000;
+    size_t nworks = 0;
+    while (!heap_.empty() && heap_[0].val <= now_ms && nworks < k_max_works) {
+        Entry *ent = container_of(heap_[0].ref, Entry, heap_idx);
+        HNode *node = hm_delete(&db_, &ent->node, &hnode_same);
+        assert(node == &ent->node);
+        (void)node;
+        entry_del(heap_, ent);
+        ++nworks;
+    }
 }
