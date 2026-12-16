@@ -455,17 +455,11 @@ int32_t EventLoop::next_timer_ms() const {
     const uint64_t now_ms = get_monotonic_msec();
     uint64_t next_ms = static_cast<uint64_t>(-1);
 
-    // ========================================================================
-    // [Ch.12 TODO] 计算空闲连接队列队头的最早超时时刻
-    // ========================================================================
-    // 实现要点：
-    //   1. 先完成 src/ds/dlist.hpp 中的 dlist_empty / dlist_detach / dlist_insert_before；
-    //   2. 若 !dlist_empty(&idle_list_)：
-    //      - 队头 idle_list_.next 是最久未活跃的连接节点；
-    //      - 通过 container_of(idle_list_.next, Conn, idle_node) 取出 Conn *conn；
-    //      - 其超时时刻为 conn->last_active_ms + config_.idle_timeout_ms；
-    //      - 更新 next_ms。
-    // ========================================================================
+    // Ch.12 空闲连接超时：队头 idle_list_.next 是最久未活跃的连接，其到期时刻即为最早空闲超时时刻
+    if (!dlist_empty(&idle_list_)) {
+        const Conn *conn = container_of(idle_list_.next, Conn, idle_node);
+        next_ms = conn->last_active_ms + config_.idle_timeout_ms;
+    }
 
     // [Ch.13 钩子] 查询 KVStore 最小堆中最近一个 TTL 键的剩余毫秒数（未实现时返回 -1）
     const int32_t ttl_timeout = store_.next_ttl_ms(now_ms);
@@ -492,16 +486,15 @@ int32_t EventLoop::next_timer_ms() const {
 void EventLoop::process_timers() {
     const uint64_t now_ms = get_monotonic_msec();
 
-    // ========================================================================
-    // [Ch.12 TODO] 扫描并关闭所有超过 idle_timeout_ms 的空闲连接
-    // ========================================================================
-    // 实现要点：
-    //   1. 循环检查 while (!dlist_empty(&idle_list_))：
-    //      - 用 container_of(idle_list_.next, Conn, idle_node) 取出队头最老连接；
-    //      - 计算 next_ms = conn->last_active_ms + config_.idle_timeout_ms；
-    //      - 若 next_ms > now_ms，说明后续节点也未超时，直接 break；
-    //      - 否则调用 conn_destroy(conn) 断开并释放连接（内部会自动 detach 链表节点）。
-    // ========================================================================
+    // Ch.12 清理超时空闲连接：链表按 last_active_ms 升序排列，遇到首个未到期节点即可提前终止
+    while (!dlist_empty(&idle_list_)) {
+        Conn *conn = container_of(idle_list_.next, Conn, idle_node);
+        const uint64_t next_ms = conn->last_active_ms + config_.idle_timeout_ms;
+        if (next_ms > now_ms) {
+            break;
+        }
+        conn_destroy(conn);
+    }
 
     // [Ch.13 钩子] 清理已到期的 TTL 键（未实现 Ch.13 时为空操作）
     store_.process_expired_keys(now_ms);

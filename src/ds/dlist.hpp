@@ -30,30 +30,26 @@ inline void dlist_init(DList *node) {
     node->next = node;
 }
 
-// 判断哨兵链表是否为空
+// 判断哨兵链表是否为空（只含哨兵自身时 next 指向自身）
 inline bool dlist_empty(const DList *node) {
-    // [Ch.12 TODO]
-    // 判断哨兵链表的 next 是否指向自身（node->next == node）。
-    // 注意：在完成 Ch.12 之前默认返回 true，确保 Ch.6 事件循环不会误触发超时关闭连接。
-    (void)node;
-    return true;
+    return node->next == node;
 }
 
-// 将节点从所在双向链表中摘除（调用前需保证节点处于合法循环链表中）
+// 将节点从所在双向链表中摘除，并重置为自环防止重复摘除或残留悬空指针
 inline void dlist_detach(DList *node) {
-    // [Ch.12 TODO]
-    // 取出 prev = node->prev 与 next = node->next，将二者首尾相连：
-    // prev->next = next; next->prev = prev;
-    (void)node;
+    DList *prev = node->prev;
+    DList *next = node->next;
+    prev->next = next;
+    next->prev = prev;
+    node->prev = node;
+    node->next = node;
 }
 
 // 将 rookie 节点插入到 target 节点之前（当 target 为哨兵头时，即等价于尾插到队尾）
 inline void dlist_insert_before(DList *target, DList *rookie) {
-    // [Ch.12 TODO]
-    // 取出 prev = target->prev，依次维护 4 条双向指针链路：
-    // prev->next = rookie; rookie->prev = prev;
-    // rookie->next = target; target->prev = rookie;
-    // 踩坑提醒：先保存 prev = target->prev，再修改 target->prev，避免覆盖后丢失前驱节点！
-    (void)target;
-    (void)rookie;
+    DList *prev = target->prev;
+    prev->next = rookie;
+    rookie->prev = prev;
+    rookie->next = target;
+    target->prev = rookie;
 }
