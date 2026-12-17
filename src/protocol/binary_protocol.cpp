@@ -11,22 +11,14 @@
 // 请求反序列化（Ch.7 手写区）
 // ============================================================================
 
-int32_t parse_req(const uint8_t *data, const size_t size, std::vector<std::string> &out) {
-    // [Ch.7 TODO] 解析请求二进制载荷：[nstr: u32][len1: u32][str1]...[lenN: u32][strN]
-    //
-    // 实现要点与边界检查：
-    //   1. 先用 cur / end 两个指针（或剩余字节数）顺序读取，严禁越界访问；
-    //   2. 首先读取 4 字节小端无符号整数 nstr；若剩余字节不足 4 或 nstr > k_max_args，返回 -1；
-    //   3. 循环 nstr 次：
-    //      - 读取 4 字节字符串长度 len；若剩余字节不足 4 或剩余字节不足 len，返回 -1；
-    //      - 将长度为 len 的字节串追加到 out（注意不能按 C 字符串 '\0' 截断，需支持二进制安全）；
-    //   4. 循环结束后必须检查是否恰好消费完全部字节（cur == end），若有冗余尾部字节则返回 -1；
-    //   5. 全部合法则返回 0。
+int32_t parse_req(const uint8_t *data, const size_t size, std::vector<std::string_view> &out) {
+    // [Ch.7 / Stage 1] 零拷贝解析请求二进制载荷：[nstr: u32][len1: u32][str1]...[lenN: u32][strN]
+    // 视图直接指向 incoming 缓冲区内存，在调用 buf_consume 前有效，彻底消除每参数的 string 堆分配。
     out.clear();
-    auto *cur = data;
-    auto *end = data + size;
+    const uint8_t *cur = data;
+    const uint8_t *end = data + size;
     uint32_t count = 0;
-    if (end - cur < 4) {
+    if (static_cast<size_t>(end - cur) < 4) {
         return -1;
     }
     std::memcpy(&count, cur, sizeof(uint32_t));
@@ -34,9 +26,18 @@ int32_t parse_req(const uint8_t *data, const size_t size, std::vector<std::strin
     if (count > k_max_args) {
         return -1;
     }
+    // 每个参数至少占 4 字节长度头，提前拦截畸形超大 count，避免无谓 reserve 触发 OOM
+    const size_t max_possible = static_cast<size_t>(end - cur) / 4;
+    if (count > max_possible) {
+        return -1;
+    }
+    if (out.capacity() < count) {
+        out.reserve(count);
+    }
+
     uint32_t len = 0;
     while (out.size() < count) {
-        if (end - cur < 4) {
+        if (static_cast<size_t>(end - cur) < 4) {
             return -1;
         }
         std::memcpy(&len, cur, sizeof(uint32_t));
@@ -44,12 +45,8 @@ int32_t parse_req(const uint8_t *data, const size_t size, std::vector<std::strin
         if (static_cast<size_t>(end - cur) < len) {
             return -1;
         }
-        std::string st(len, '\0');
-        if (len > 0) {
-            std::memcpy(st.data(), cur, len);
-        }
+        out.emplace_back(reinterpret_cast<const char *>(cur), len);
         cur += len;
-        out.push_back(std::move(st));
     }
     if (cur != end) {
         return -1;
@@ -86,8 +83,8 @@ void out_nil(Buffer &out) {
 }
 
 void out_str(Buffer &out, const char *s, size_t size) {
-    // [Ch.9 TODO] 写入 TAG_STR：[TAG_STR: u8][size: u32][bytes: size]
-    // 注意：size 可能为 0（空字符串），追加字节前注意处理空指针/零长度情况。
+    // 写入 TAG_STR：[TAG_STR: u8][size: u32][bytes: size]，提前预留一次空间减少容量判断
+    out.reserve_extra(1 + 4 + size);
     buf_append_u8(out, TAG_STR);
     buf_append_u32(out, static_cast<uint32_t>(size));
     if (size > 0) {
@@ -95,25 +92,25 @@ void out_str(Buffer &out, const char *s, size_t size) {
     }
 }
 
-void out_str(Buffer &out, const std::string &s) {
-    // [Ch.9 TODO] 复用 out_str(out, s.data(), s.size())
+void out_str(Buffer &out, std::string_view s) {
     out_str(out, s.data(), s.size());
 }
 
 void out_int(Buffer &out, int64_t val) {
-    // [Ch.9 TODO] 写入 TAG_INT：[TAG_INT: u8][val: i64]（小端序）
+    out.reserve_extra(1 + 8);
     buf_append_u8(out, TAG_INT);
     buf_append_i64(out, val);
 }
 
 void out_dbl(Buffer &out, double val) {
-    // [Ch.9 TODO] 写入 TAG_DBL：[TAG_DBL: u8][val: f64]（IEEE 754 8 字节）
+    out.reserve_extra(1 + 8);
     buf_append_u8(out, TAG_DBL);
     buf_append_dbl(out, val);
 }
 
-void out_err(Buffer &out, uint32_t code, const std::string &msg) {
-    // [Ch.9 TODO] 写入 TAG_ERR：[TAG_ERR: u8][code: u32][msg.size(): u32][msg bytes]
+void out_err(Buffer &out, uint32_t code, std::string_view msg) {
+    // 写入 TAG_ERR：[TAG_ERR: u8][code: u32][msg.size(): u32][msg bytes]
+    out.reserve_extra(1 + 4 + 4 + msg.size());
     buf_append_u8(out, TAG_ERR);
     buf_append_u32(out, code);
     buf_append_u32(out, static_cast<uint32_t>(msg.size()));
@@ -123,16 +120,16 @@ void out_err(Buffer &out, uint32_t code, const std::string &msg) {
 }
 
 void out_arr(Buffer &out, uint32_t n) {
-    // [Ch.9 TODO] 写入定长数组头：[TAG_ARR: u8][n: u32]
-    // 随后由调用方连续写出 n 个元素。
+    out.reserve_extra(1 + 4);
     buf_append_u8(out, TAG_ARR);
     buf_append_u32(out, n);
 }
 
 size_t out_begin_arr(Buffer &out) {
+    out.reserve_extra(1 + 4);
     buf_append_u8(out, TAG_ARR);
     buf_append_u32(out, 0);
-    return out.size() - 4; // 元素个数 n 占位处的字节偏移（不可存指针，防 vector 扩容失效）
+    return out.size() - 4; // 元素个数 n 占位处的相对偏移（不受 compact / 扩容影响）
 }
 
 void out_end_arr(Buffer &out, size_t ctx, uint32_t n) {
@@ -165,7 +162,7 @@ void response_end(Buffer &out, size_t header) {
     //   3. 将 uint32_t(msg_size) 通过 std::memcpy 回填到 &out[header]。
     size_t msg_size = response_size(out, header);
     if (msg_size > k_max_msg) {
-        out.resize(header + 4);
+        out.truncate(header + 4);
         out_err(out, ERR_TOO_BIG, "response is too big.");
         msg_size = response_size(out, header);
     }
@@ -230,28 +227,26 @@ StepResult BinaryProtocol::try_one_request(Buffer &incoming, Buffer &outgoing, K
     // 【已停用：Ch.7 - Ch.8 V1 键值命令协议】
     // payload 解析为命令 -> KVStore::do_request_v1 执行 -> 编码为 [status][data] 响应。
     // ------------------------------------------------------------------------
-    std::vector<std::string> cmd;
-    if (parse_req(request, len, cmd) < 0) {
+    if (parse_req(request, len, cmd_buf_) < 0) {
         std::fprintf(stderr, "[protocol] 请求格式非法，断开连接\n");
         return StepResult::kError;
     }
     Response resp;
-    store.do_request_v1(cmd, resp);
+    store.do_request_v1(cmd_buf_, resp);
     make_response(resp, outgoing);
     */
 
     // ------------------------------------------------------------------------
-    // 【当前激活：Ch.9 - Ch.14 完整 TLV 协议】
-    // payload 解析为命令 -> response_begin -> KVStore::do_request -> response_end。
+    // 【当前激活：Ch.9 - Ch.14 完整 TLV 协议 + Stage 1 零拷贝视图解析】
+    // payload 解析为视图（复用 cmd_buf_）-> response_begin -> KVStore::do_request -> response_end。
     // ------------------------------------------------------------------------
-    std::vector<std::string> cmd;
-    if (parse_req(request, len, cmd) < 0) {
+    if (parse_req(request, len, cmd_buf_) < 0) {
         std::fprintf(stderr, "[protocol] 请求格式非法，断开连接\n");
         return StepResult::kError;
     }
     size_t header_pos = 0;
     response_begin(outgoing, &header_pos);
-    store.do_request(cmd, outgoing);
+    store.do_request(cmd_buf_, outgoing);
     response_end(outgoing, header_pos);
 
     // 4. 从输入缓冲区移除已处理的完整帧，返回 kContinue 以继续处理后续粘包/Pipelining

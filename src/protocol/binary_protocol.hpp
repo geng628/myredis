@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/buffer.hpp"
@@ -55,8 +56,9 @@ enum ErrCode : uint32_t {
 // 请求解析与响应序列化函数（Ch.7 / Ch.9 / Ch.11 手写 TODO）
 // ============================================================================
 
-// [Ch.7] 解析请求载荷 [nstr: u32][len1: u32][str1]... 到 out；成功返回 0，失败返回 -1
-int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out);
+// [Ch.7 / Stage 1] 解析请求载荷 [nstr: u32][len1: u32][str1]... 到 out（零拷贝视图）；
+// out 中的 string_view 直接指向 [data, data + size)，在消费 incoming 前有效；成功返回 0，失败返回 -1
+int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string_view> &out);
 
 // [Ch.7] 将 V1 响应 Response 编码为 [outer_len: u32][status: u32][data...] 追加到 out
 void make_response(const Response &resp, Buffer &out);
@@ -64,10 +66,10 @@ void make_response(const Response &resp, Buffer &out);
 // [Ch.9] TLV 基础类型序列化辅助函数
 void out_nil(Buffer &out);
 void out_str(Buffer &out, const char *s, size_t size);
-void out_str(Buffer &out, const std::string &s);
+void out_str(Buffer &out, std::string_view s);
 void out_int(Buffer &out, int64_t val);
 void out_dbl(Buffer &out, double val);
-void out_err(Buffer &out, uint32_t code, const std::string &msg);
+void out_err(Buffer &out, uint32_t code, std::string_view msg);
 void out_arr(Buffer &out, uint32_t n);
 
 // [Ch.11] 不定长数组延迟回填接口（例如 zquery 事先不知道输出元素个数）
@@ -89,4 +91,8 @@ public:
     const char *name() const override {
         return "binary";
     }
+
+private:
+    // 在单线程事件循环中跨请求复用参数视图数组容量，消除每条请求的 vector 堆分配
+    std::vector<std::string_view> cmd_buf_;
 };

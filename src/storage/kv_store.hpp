@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/buffer.hpp"
@@ -59,11 +60,11 @@ public:
     KVStore(const KVStore &) = delete;
     KVStore &operator=(const KVStore &) = delete;
 
-    // [Ch.7 - Ch.8] 过渡版命令分发接口（输出固定 [status][data] 响应）
-    void do_request_v1(std::vector<std::string> &cmd, Response &out);
+    // [Ch.7 - Ch.8 / Stage 1] 过渡版命令分发接口（零拷贝视图，输出固定 [status][data] 响应）
+    void do_request_v1(const std::vector<std::string_view> &cmd, Response &out);
 
-    // [Ch.9 - Ch.14] 正式版命令分发接口（输出 TLV 编码响应到 out 缓冲区）
-    void do_request(std::vector<std::string> &cmd, Buffer &out);
+    // [Ch.9 - Ch.14 / Stage 1] 正式版命令分发接口（零拷贝视图，输出 TLV 编码响应到 out 缓冲区）
+    void do_request(const std::vector<std::string_view> &cmd, Buffer &out);
 
     // [Ch.13] 计算距离最近一个待过期键到期的剩余毫秒数；无 TTL 键时返回 -1
     int32_t next_ttl_ms(uint64_t now_ms) const;

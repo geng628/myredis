@@ -342,22 +342,25 @@ void EventLoop::handle_accept() {
 }
 
 void EventLoop::handle_read(Conn *conn) {
-    // 1. 执行单次非阻塞 read()（64KB 栈上临时缓冲），将内核接收缓冲中的数据追加到 incoming。
-    //    为什么只读一次 64KB 而不死循环读到 EAGAIN？
-    //      既能通过 64KB 大块读取摊薄系统调用开销，又能防止某个高速灌包的客户端霸占事件循环、
-    //      饿死其他并发连接；若内核还有剩余数据，下一轮 poll() 会立即再次触发 POLLIN。
+    // 1. 直接向 incoming 尾部预留空间执行单次非阻塞 read()，省去栈缓冲二次拷贝与清零：
+    //    - 空缓冲首次按 16KB 预留，在数千空闲/小包连接下显著压低 RSS 占用；
+    //    - 已有半包残余数据时切至 64KB，提升大包与深度 Pipeline 的单次吞吐效率；
+    //    - 仍只读一次而不死循环到 EAGAIN，防止单个高速灌包客户端饿死其他并发连接。
     //    同时区分 EINTR 与 EAGAIN：
     //      - EINTR  : 调用被信号打断，可立即重试；
     //      - EAGAIN / EWOULDBLOCK : 非阻塞 fd 当前确实无可读数据，正常返回等待下次 poll()。
-    uint8_t buf[64 * 1024];
+    constexpr size_t kInitialReadChunk = 16 * 1024;
+    constexpr size_t kLargeReadChunk = 64 * 1024;
+    const size_t chunk = conn->incoming.empty() ? kInitialReadChunk : kLargeReadChunk;
+    uint8_t *dst = conn->incoming.prepare_write(chunk);
     ssize_t rv = 0;
     do {
-        rv = ::read(conn->fd, buf, sizeof(buf));
+        rv = ::read(conn->fd, dst, chunk);
     } while (rv < 0 && errno == EINTR);
 
     if (rv < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return; // 本次暂无可读数据，等待下一轮 poll()
+            return; // 本次暂无可读数据，未调用 commit_write，incoming 有效长度保持不变
         }
         std::fprintf(stderr, "[net] read(fd=%d) 失败: %s\n", conn->fd, std::strerror(errno));
         conn->want_close = true;
@@ -370,7 +373,7 @@ void EventLoop::handle_read(Conn *conn) {
         return;
     }
 
-    buf_append(conn->incoming, buf, static_cast<size_t>(rv));
+    conn->incoming.commit_write(static_cast<size_t>(rv));
 
     // 2. 循环调用协议层拆包处理，一次性消费 incoming 中已到达的全部完整请求：
     //    - 若客户端通过 Pipelining 一次发来 50 条命令，这里会连续处理 50 次并把 50 条响应攒进 outgoing；

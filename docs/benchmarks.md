@@ -64,9 +64,52 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 
 火焰图清晰表明：**主线程约一半的 CPU 时间消耗在 `_platform_memmove`（`buf_consume` 的 `vector::erase`）和每请求高频 `malloc`/`free`/`memset`（`std::vector<std::string>` 与 `LookupKey` 深拷贝）上**。因此 Stage 1 优先落地「游标 Buffer + `std::string_view` 零拷贝解析」，预计在 `GET Pipeline`、`GET/SET 并发` 和 `ZQUERY` 场景均会带来最显著的收益。
 
+## Stage 1：游标 Buffer + `std::string_view` 零拷贝（基于 `e1c7489`，未提交）
+
+### 改动要点
+
+1. **原始内存游标 `Buffer`**（`src/common/buffer.hpp`）：以 `read_pos_` / `write_pos_` / `cap_` 取代 `std::vector<uint8_t>`，消费降至均摊 $O(1)$，提供 `prepare_write()`/`commit_write()`、`compact()` 按需紧缩及 >128KB 读空自动缩回 16KB；所有外部偏移均相对 `read_pos_`。
+2. **零多余拷贝直接 `read()`**（`src/net/event_loop.cpp`、`src/client.cpp`）：去掉 64KB 栈缓冲二次拷贝，直接向 `incoming` 尾部预留空间读取（空缓冲 16KB、半包续读 64KB）。
+3. **热路径零拷贝解析与整数/浮点解析加速**（`src/protocol/binary_protocol.{hpp,cpp}`、`src/storage/kv_store.{hpp,cpp}`）：`parse_req` 改用 `std::vector<std::string_view>` 并跨请求复用 `cmd_buf_`；`LookupKey::key` 改为 `std::string_view`；`do_set` 复用原有 `std::string` 容量；`str2dbl`/`str2int` 升级为 C++17 `std::from_chars`。
+4. **单元测试**（`tests/unit/test_buffer.cpp`）：覆盖游标复用、紧缩、带死区扩容、前置未读字节回填不变式、`truncate` 与空闲缩容、移动语义；Release 与 ASan/UBSan 双套 `ctest` **6/6 通过**。
+
+### 6 场景实测对比（独享无并发干扰复测）
+
+| 场景 | Stage 0 QPS | Stage 1 QPS | QPS 变化 | Stage 1 平均 (μs) | Stage 1 P50 (μs) | Stage 0 → 1 P99 (μs) | P99 变化 | 延迟粒度 | RSS (MB) | 错误数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| GET 单连接 (c=1, P=1) | 68,962 | 71,790 | **+4.1%** | 13.4 | 13.0 | 23.0 → 33.0 | +43.5% | request | 4.3 | 0 |
+| SET 并发 (c=16, P=1) | 229,559 | 262,112 | **+14.2%** | 54.5 | 54.0 | 155.0 → 108.0 | **-30.3%** | request | 11.6 | 0 |
+| GET 并发 (c=16, P=1) | 243,896 | 244,550 | +0.3% | 58.5 | 58.0 | 136.0 → 118.0 | **-13.2%** | request | 19.6 | 0 |
+| GET Pipeline (c=16, P=64) | 3,742,174 | 6,853,595 | **+83.1%** | 133.5 | 128.0 | 550.0 → 301.0 | **-45.3%** | batch | 20.0 | 0 |
+| GET 高空闲连接 (c=16, P=1, idle=500) | 132,424 | 125,294 | -5.4% | 124.3 | 111.0 | 236.0 → 324.0 | +37.3% | request | 4.7 | 0 |
+| ZQUERY (c=16, P=16) | 1,169,763 | 2,120,475 | **+81.3%** | 108.2 | 105.0 | 789.0 → 222.0 | **-71.9%** | batch | 2.9 | 0 |
+
+> 注：`P=1` 场景主要受内核 loopback RTT 与 `poll()` 扫描主导（`idle=500` 仍只有 ~125k QPS，单次微秒级尾延迟偶有系统调度抖动）；而 CPU/内存热路径主导的 `GET Pipeline` 与 `ZQUERY` 分别暴涨 **+83.1%** 与 **+81.3%**，P99 分别骤降 **-45.3%** 与 **-71.9%**。另 `Ch.14` 黑盒测试中 `del 2000 成员` 耗时从 `0.19ms` 降至 `0.08ms`，并发 `(set+get)` 最大延迟从 `2.64ms` 降至 `0.34ms`。
+
+### `GET Pipeline (c=16, P=64)` CPU 热点变化（`sample` 2s）
+
+使用 `--test get -c 16 -P 64 -n 15000000 --keysize 32 -d 128 -r 50000` 触发持续负载（6,446,573 QPS），完整报告已保留至 `build-release/stage1_sample.txt`。剔除 4 个休眠的后台线程池线程（`__psynch_cvwait` 6,844 采样）后，对比如下：
+
+| 热点函数 | Stage 0 采样 | Stage 1 采样 | 说明 |
+| :--- | ---: | ---: | :--- |
+| `malloc` / `free` / `operator new` / `_platform_memset` / `__bzero` | 434+ | **< 5（消失）** | 零拷贝 `string_view` + 复用 `cmd_buf_` + `LookupKey` 彻底消灭每请求堆分配与清零 |
+| `_platform_memmove` | 239 | **18 (-92.5%)** | 游标 `Buffer` 消灭 `vector::erase` 的 $O(K^2)$ 左移拷贝 |
+| `hm_lookup` | 328 | **458** | 当前**第一大热点**（总吞吐接近翻倍后占比凸显）→ **Stage 3 目标** |
+| `poll` | 41 | **287** | 当前**第二大热点**（且 `idle=500` 腰斩）→ **Stage 2 目标** |
+| `write` / `read` | 202 / 86 | 277 / 185 | 吞吐近翻倍后的系统调用正常占比上升 |
+| `KVStore::do_request` | 81 | **224** | 命令字符串分支线性比较 → **Stage 3 目标** |
+| `Buffer::ensure_writable` | — | 64 | 仅在缓冲扩容或紧缩时出现 |
+
+### 回归验证状态
+
+- `build-release` 与 `build-asan` 均成功，Stage 1 修改/新增文件 **0 警告**
+- `ctest --test-dir build-release` 与 `ctest --test-dir build-asan`：均 **6/6 通过**
+- 集成测试：`Ch.9`（2/2）、`Ch.11`（4/4，Release 与 ASan 双通过）、`Ch.12`（3/3）、`Ch.13`（4/4）、`Ch.14`（2/2）全部通过
+- ASan 压测冒烟（`mixed -c 4 -P 64 -n 4000 --keysize 32 -d 128 -r 500`）与 `client set/get/del` 冒烟：`errors=0`、`exit=0`
+
 ## 后续阶段记录（待执行）
 
-- **Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）
+- ~~**Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）~~ ✅ 已完成
 - **Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复
 - **Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警
 - **Stage 4**：RESP2 协议适配与 `redis-benchmark` 对标

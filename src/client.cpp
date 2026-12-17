@@ -235,9 +235,14 @@ bool recv_frame(int fd, Buffer &payload) {
         return false;
     }
 
-    payload.resize(len);
-    if (len > 0 && read_full(fd, payload.data(), len) != 0) {
-        return false;
+    // 直接读取到 Buffer 未初始化预留区，省去冗余零初始化
+    payload.clear();
+    if (len > 0) {
+        uint8_t *dst = payload.prepare_write(len);
+        if (read_full(fd, dst, len) != 0) {
+            return false;
+        }
+        payload.commit_write(len);
     }
     return true;
 }

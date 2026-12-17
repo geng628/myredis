@@ -100,6 +100,7 @@ function(add_unit_test target_name source_file)
     add_test(NAME ${target_name} COMMAND ${target_name})
 endfunction()
 
+add_unit_test(test_buffer      tests/unit/test_buffer.cpp)
 add_unit_test(test_hashtable   tests/unit/test_hashtable.cpp)
 add_unit_test(test_avl         tests/unit/test_avl.cpp)
 add_unit_test(test_zset        tests/unit/test_zset.cpp)

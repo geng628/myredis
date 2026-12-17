@@ -1,10 +1,10 @@
 #include "storage/kv_store.hpp"
 
 #include <cassert>  // assert
-#include <cerrno>   // errno, ERANGE
+#include <cctype>   // std::isdigit
+#include <charconv> // std::from_chars
 #include <climits>  // INT32_MAX
 #include <cmath>    // std::isnan
-#include <cstdlib>  // std::strtod, std::strtoll
 
 #include "common/common.hpp"
 
@@ -54,21 +54,30 @@
 
 namespace {
 
-// 查找用的临时键：只带 HNode 与 key，比构造完整 Entry（含 ZSet 等）轻量
+// 查找用的临时键（Stage 1 零拷贝视图）：只带 HNode 与 string_view，查表不再堆分配或拷贝 key
 struct LookupKey {
     HNode node;
-    std::string key;
+    std::string_view key;
 };
 
-uint64_t key_hash(const std::string &s) {
+uint64_t key_hash(std::string_view s) {
     return str_hash(reinterpret_cast<const uint8_t *>(s.data()), s.size());
 }
 
-LookupKey make_lookup_key(const std::string &key) {
+LookupKey make_lookup_key(std::string_view key) {
     LookupKey lk;
     lk.key = key;
     lk.node.hcode = key_hash(key);
     return lk;
+}
+
+// 安全将 string_view 写入 std::string（复用 dst 已有 capacity，且避开空指针传给 assign）
+void assign_sv(std::string &dst, std::string_view src) {
+    if (src.empty()) {
+        dst.clear();
+    } else {
+        dst.assign(src.data(), src.size());
+    }
 }
 
 // 哈希表比较回调：node 是表中的 Entry，key 是调用方传入的 LookupKey
@@ -138,33 +147,38 @@ void entry_del(std::vector<HeapItem> &heap, ThreadPool &tp, Entry *ent) {
     }
 }
 
-// 严格解析浮点数：拒绝空串、尾部垃圾字符与 NaN
-bool str2dbl(const std::string &s, double &out) {
+// 严格解析浮点数（Stage 1：使用 C++17 std::from_chars，零 locale 开销、无需 '\0' 结尾）
+bool str2dbl(std::string_view s, double &out) {
     if (s.empty()) {
         return false;
     }
-    char *endp = nullptr;
-    out = std::strtod(s.c_str(), &endp);
-    return endp == s.data() + s.size() && !std::isnan(out);
+    // std::from_chars 不接受前导 '+'，按原 strtod 语义仅放行单个 '+' 后接数字或小数点
+    if (s.size() >= 2 && s[0] == '+' &&
+        (std::isdigit(static_cast<unsigned char>(s[1])) || s[1] == '.')) {
+        s.remove_prefix(1);
+    }
+    const char *begin = s.data();
+    const char *end = begin + s.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, out);
+    return ec == std::errc{} && ptr == end && !std::isnan(out);
 }
 
-// 严格解析十进制 int64：拒绝空串、尾部垃圾字符与溢出
-bool str2int(const std::string &s, int64_t &out) {
+// 严格解析十进制 int64（Stage 1：使用 C++17 std::from_chars，拒绝空串、尾部垃圾与溢出）
+bool str2int(std::string_view s, int64_t &out) {
     if (s.empty()) {
         return false;
     }
-    errno = 0;
-    char *endp = nullptr;
-    const long long val = std::strtoll(s.c_str(), &endp, 10);
-    if (errno == ERANGE || endp != s.data() + s.size()) {
-        return false;
+    if (s.size() >= 2 && s[0] == '+' && std::isdigit(static_cast<unsigned char>(s[1]))) {
+        s.remove_prefix(1);
     }
-    out = static_cast<int64_t>(val);
-    return true;
+    const char *begin = s.data();
+    const char *end = begin + s.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, out, 10);
+    return ec == std::errc{} && ptr == end;
 }
 
 // 查找已有 ZSet：不存在时将 out_zset 置为 nullptr 并返回 true；类型冲突写入 ERR_BAD_TYP 返回 false
-bool expect_zset(HMap &db, const std::string &key, Buffer &out, ZSet *&out_zset) {
+bool expect_zset(HMap &db, std::string_view key, Buffer &out, ZSet *&out_zset) {
     LookupKey lk = make_lookup_key(key);
     HNode *node = hm_lookup(&db, &lk.node, &entry_eq);
     if (!node) {
@@ -182,7 +196,7 @@ bool expect_zset(HMap &db, const std::string &key, Buffer &out, ZSet *&out_zset)
 
 // ---- TLV 命令处理函数（按命令拆分，保持 KVStore::do_request 路由简洁） ----
 
-void do_get(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_get(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     HNode *node = hm_lookup(&db, &lk.node, &entry_eq);
     if (!node) {
@@ -197,7 +211,7 @@ void do_get(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
     out_str(out, ent->str);
 }
 
-void do_set(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_set(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     if (HNode *node = hm_lookup(&db, &lk.node, &entry_eq)) {
         Entry *ent = container_of(node, Entry, node);
@@ -205,13 +219,13 @@ void do_set(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
             out_err(out, ERR_BAD_TYP, "a non-string value exists.");
             return;
         }
-        ent->str = cmd[2];
+        assign_sv(ent->str, cmd[2]);
     } else {
         Entry *ent = new Entry();
-        ent->key = cmd[1];
+        assign_sv(ent->key, cmd[1]);
         ent->node.hcode = lk.node.hcode;
         ent->type = T_STR;
-        ent->str = cmd[2];
+        assign_sv(ent->str, cmd[2]);
         hm_insert(&db, &ent->node);
     }
     out_nil(out);
@@ -220,7 +234,7 @@ void do_set(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
 void do_del(HMap &db,
             std::vector<HeapItem> &heap,
             ThreadPool &tp,
-            const std::vector<std::string> &cmd,
+            const std::vector<std::string_view> &cmd,
             Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     if (HNode *node = hm_delete(&db, &lk.node, &entry_eq)) {
@@ -237,7 +251,7 @@ void do_keys(HMap &db, Buffer &out) {
 }
 
 // zadd <key> <score> <name>
-void do_zadd(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_zadd(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     double score = 0.0;
     if (!str2dbl(cmd[2], score)) {
         out_err(out, ERR_BAD_ARG, "expect float.");
@@ -248,7 +262,7 @@ void do_zadd(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
     Entry *ent = nullptr;
     if (!node) {
         ent = new Entry();
-        ent->key = cmd[1];
+        assign_sv(ent->key, cmd[1]);
         ent->node.hcode = lk.node.hcode;
         ent->type = T_ZSET;
         hm_insert(&db, &ent->node);
@@ -259,13 +273,13 @@ void do_zadd(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
             return;
         }
     }
-    const std::string &name = cmd[3];
+    const std::string_view name = cmd[3];
     const bool added = zset_insert(&ent->zset, name.data(), name.size(), score);
     out_int(out, added ? 1 : 0);
 }
 
 // zrem <key> <name>
-void do_zrem(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_zrem(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     ZSet *zset = nullptr;
     if (!expect_zset(db, cmd[1], out, zset)) {
         return;
@@ -274,7 +288,7 @@ void do_zrem(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
         out_int(out, 0);
         return;
     }
-    const std::string &name = cmd[2];
+    const std::string_view name = cmd[2];
     ZNode *znode = zset_lookup(zset, name.data(), name.size());
     if (znode) {
         zset_delete(zset, znode);
@@ -283,7 +297,7 @@ void do_zrem(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
 }
 
 // zscore <key> <name>
-void do_zscore(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_zscore(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     ZSet *zset = nullptr;
     if (!expect_zset(db, cmd[1], out, zset)) {
         return;
@@ -292,7 +306,7 @@ void do_zscore(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
         out_nil(out);
         return;
     }
-    const std::string &name = cmd[2];
+    const std::string_view name = cmd[2];
     ZNode *znode = zset_lookup(zset, name.data(), name.size());
     if (!znode) {
         out_nil(out);
@@ -302,13 +316,13 @@ void do_zscore(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
 }
 
 // zquery <key> <score> <name> <offset> <limit>
-void do_zquery(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
+void do_zquery(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     double score = 0.0;
     if (!str2dbl(cmd[2], score)) {
         out_err(out, ERR_BAD_ARG, "expect fp number.");
         return;
     }
-    const std::string &name = cmd[3];
+    const std::string_view name = cmd[3];
     int64_t offset = 0;
     int64_t limit = 0;
     if (!str2int(cmd[4], offset) || !str2int(cmd[5], limit)) {
@@ -338,7 +352,10 @@ void do_zquery(HMap &db, const std::vector<std::string> &cmd, Buffer &out) {
 }
 
 // pexpire <key> <ttl_ms>
-void do_expire(HMap &db, std::vector<HeapItem> &heap, const std::vector<std::string> &cmd, Buffer &out) {
+void do_expire(HMap &db,
+               std::vector<HeapItem> &heap,
+               const std::vector<std::string_view> &cmd,
+               Buffer &out) {
     int64_t ttl_ms = 0;
     if (!str2int(cmd[2], ttl_ms)) {
         out_err(out, ERR_BAD_ARG, "expect int64.");
@@ -354,7 +371,10 @@ void do_expire(HMap &db, std::vector<HeapItem> &heap, const std::vector<std::str
 }
 
 // pttl <key>
-void do_ttl(HMap &db, const std::vector<HeapItem> &heap, const std::vector<std::string> &cmd, Buffer &out) {
+void do_ttl(HMap &db,
+            const std::vector<HeapItem> &heap,
+            const std::vector<std::string_view> &cmd,
+            Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     HNode *node = hm_lookup(&db, &lk.node, &entry_eq);
     if (!node) {
@@ -394,7 +414,7 @@ KVStore::~KVStore() {
     hm_clear(&db_);
 }
 
-void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
+void KVStore::do_request_v1(const std::vector<std::string_view> &cmd, Response &out) {
     // [Ch.7 TODO] 使用 legacy_map_ 实现 V1 协议命令：
     //   - cmd.size() == 2 && cmd[0] == "get"：
     //     查找 legacy_map_，不存在置 out.status = RES_NX；存在则写入 out.data 并置 RES_OK。
@@ -421,13 +441,13 @@ void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
     } else if (cmd.size() == 3 && cmd[0] == "set") {
         LookupKey lk = make_lookup_key(cmd[1]);
         if (HNode *node = hm_lookup(&db_, &lk.node, &entry_eq)) {
-            container_of(node, Entry, node)->str = cmd[2];  // 已存在：覆盖 value
+            assign_sv(container_of(node, Entry, node)->str, cmd[2]); // 已存在：复用容量覆盖 value
         } else {
-            Entry *ent = new Entry();                         // 不存在：新建 Entry 并插入
-            ent->key = cmd[1];
+            Entry *ent = new Entry();                                // 不存在：新建 Entry 并插入
+            assign_sv(ent->key, cmd[1]);
             ent->node.hcode = lk.node.hcode;
             ent->type = T_STR;
-            ent->str = cmd[2];
+            assign_sv(ent->str, cmd[2]);
             hm_insert(&db_, &ent->node);
         }
         out.status = RES_OK;
@@ -442,7 +462,7 @@ void KVStore::do_request_v1(std::vector<std::string> &cmd, Response &out) {
     }
 }
 
-void KVStore::do_request(std::vector<std::string> &cmd, Buffer &out) {
+void KVStore::do_request(const std::vector<std::string_view> &cmd, Buffer &out) {
     // [Ch.9 TODO] TLV 协议基础命令路由（输出通过 protocol/binary_protocol.hpp 的 out_* 系列函数完成）：
     //   - get <key>     -> 存在返回 out_str；不存在返回 out_nil；（Ch.11 起非 T_STR 返回 ERR_BAD_TYP）
     //   - set <key> <v> -> 新增或覆盖字符串值，返回 out_nil；（Ch.11 起若原为非 T_STR 返回 ERR_BAD_TYP）
