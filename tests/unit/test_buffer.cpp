@@ -7,8 +7,8 @@
 //   3. 按需 compact（read_pos > 0）与带死区扩容后内容逐字节无错乱
 //   4. 相对偏移回填不变式：存在前置未读字节且 read_pos > 0 时，
 //      调用 response_begin / out_begin_arr / 触发 compact 与扩容 / out_end_arr / response_end
-//   5. truncate 回退（含回退至 0 触发缩容）不破坏前置未读字节
-//   6. 空闲大缓冲自动缩容（超过 128KB 后读空缩回 <= 128KB）
+//   5. truncate 回退（含回退至 0 遵守迟滞缩容）不破坏前置未读字节
+//   6. 空闲大缓冲迟滞缩容（持续大包不抖动、连续低水位读空后缩回 kShrinkTarget、大包重置计数）
 //   7. 移动构造与移动赋值语义完整
 // ============================================================================
 
@@ -195,24 +195,85 @@ void test_truncate_and_shrink() {
                buf.size() == head.size() && std::memcmp(buf.data(), head.data(), head.size()) == 0,
                "truncate 保留前缀内容不匹配");
 
-    // 写入 512KB 触发大缓冲扩容，然后全部 consume 验证自动缩容
+    // 1. 持续大包不缩容（防抖动回归）：反复写入 512KB 并读空，容量应保持热复用不缩回
     std::vector<uint8_t> huge(512 * 1024, 0xAB);
     buf_append(buf, huge.data(), huge.size());
+    const size_t cap_huge = buf.capacity();
     CHECK_TRUE("truncate_and_shrink",
-               buf.capacity() > Buffer::kShrinkThreshold,
+               cap_huge > Buffer::kShrinkThreshold,
                "写入 512KB 后 capacity 应大于缩容阈值");
-
     buf_consume(buf, buf.size());
     CHECK_TRUE("truncate_and_shrink",
-               buf.empty() && buf.capacity() <= Buffer::kShrinkThreshold,
-               "读空大缓冲后未触发缩容: capacity=" << buf.capacity());
+               buf.empty() && buf.capacity() == cap_huge,
+               "单次大包读空后不应立即缩容: capacity=" << buf.capacity());
 
-    // 再测 truncate(0) 触发缩容
+    for (uint32_t i = 0; i < Buffer::kShrinkIdleDrains * 2; ++i) {
+        buf_append(buf, huge.data(), huge.size());
+        buf_consume(buf, buf.size());
+        CHECK_TRUE("truncate_and_shrink",
+                   buf.capacity() == cap_huge,
+                   "持续大包第 " << i << " 轮发生无谓缩容: capacity=" << buf.capacity());
+    }
+
+    // 2. 连续低水位（<= cap_/4）读空达到 kShrinkIdleDrains 次后才缩回 kShrinkTarget
+    const std::vector<uint8_t> small(100, 0xCD);
+    for (uint32_t i = 1; i < Buffer::kShrinkIdleDrains; ++i) {
+        buf_append(buf, small.data(), small.size());
+        buf_consume(buf, buf.size());
+        CHECK_TRUE("truncate_and_shrink",
+                   buf.capacity() > Buffer::kShrinkThreshold,
+                   "低水位读空未满阈值就提前缩容 i=" << i << " capacity=" << buf.capacity());
+    }
+    buf_append(buf, small.data(), small.size());
+    buf_consume(buf, buf.size());
+    CHECK_TRUE("truncate_and_shrink",
+               buf.empty() && buf.capacity() == Buffer::kShrinkTarget,
+               "连续低水位读空满阈值后未缩回 kShrinkTarget: capacity=" << buf.capacity());
+
+    // 3. 单次大包会重置连续低水位计数
+    buf_append(buf, huge.data(), huge.size());
+    buf_consume(buf, buf.size());
+    for (uint32_t i = 1; i < Buffer::kShrinkIdleDrains; ++i) {
+        buf_append(buf, small.data(), small.size());
+        buf_consume(buf, buf.size());
+    }
+    CHECK_TRUE("truncate_and_shrink",
+               buf.capacity() > Buffer::kShrinkThreshold,
+               "重置计数前不应缩容");
+    buf_append(buf, huge.data(), huge.size());
+    buf_consume(buf, buf.size());
+    for (uint32_t i = 1; i < Buffer::kShrinkIdleDrains; ++i) {
+        buf_append(buf, small.data(), small.size());
+        buf_consume(buf, buf.size());
+        CHECK_TRUE("truncate_and_shrink",
+                   buf.capacity() > Buffer::kShrinkThreshold,
+                   "大包重置计数后提前缩容 i=" << i << " capacity=" << buf.capacity());
+    }
+    buf_append(buf, small.data(), small.size());
+    buf_consume(buf, buf.size());
+    CHECK_TRUE("truncate_and_shrink",
+               buf.empty() && buf.capacity() == Buffer::kShrinkTarget,
+               "重置后再满低水位阈值后未缩回 kShrinkTarget: capacity=" << buf.capacity());
+
+    // 4. truncate(0) 同样遵守迟滞缩容（首轮大包不缩容，连续低水位后缩回 kShrinkTarget）
     buf_append(buf, huge.data(), huge.size());
     buf.truncate(0);
     CHECK_TRUE("truncate_and_shrink",
-               buf.empty() && buf.capacity() <= Buffer::kShrinkThreshold,
-               "truncate(0) 后未触发缩容: capacity=" << buf.capacity());
+               buf.empty() && buf.capacity() > Buffer::kShrinkThreshold,
+               "大包 truncate(0) 后不应立即缩容: capacity=" << buf.capacity());
+    const std::vector<uint8_t> tiny(16, 0xEF);
+    for (uint32_t i = 0; i < Buffer::kShrinkIdleDrains - 1; ++i) {
+        buf_append(buf, tiny.data(), tiny.size());
+        buf.truncate(0);
+    }
+    CHECK_TRUE("truncate_and_shrink",
+               buf.capacity() > Buffer::kShrinkThreshold,
+               "truncate(0) 低水位未满阈值前不应缩容: capacity=" << buf.capacity());
+    buf_append(buf, tiny.data(), tiny.size());
+    buf.truncate(0);
+    CHECK_TRUE("truncate_and_shrink",
+               buf.empty() && buf.capacity() == Buffer::kShrinkTarget,
+               "truncate(0) 连续低水位满阈值后未缩回 kShrinkTarget: capacity=" << buf.capacity());
 }
 
 void test_move_semantics() {

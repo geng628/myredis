@@ -20,8 +20,9 @@
 //      彻底消灭 Pipelining 批量拆包时的 O(K^2) 左移开销。
 //   2. 直接使用 malloc / realloc / free：提供 prepare_write() + commit_write()，
 //      供 ::read() 直接写入尾部连续空间，省去 64KB 栈缓冲二次拷贝与 resize 冗余清零。
-//   3. 均摊 O(1) 按需紧缩（compact）+ 空闲大缓冲缩容：
-//      偶发超大报文（如 32MB）发完读空后自动缩回 16KB，避免连接长期占用高 RSS。
+//   3. 均摊 O(1) 按需紧缩（compact）+ 空闲大缓冲迟滞缩容：
+//      偶发超大报文（如 32MB）发完并连续低水位读空后自动缩回 16KB，
+//      同时避免持续大包流水线反复缩扩引发内核缺页风暴。
 //
 // 核心不变式：
 //   - read_pos_ <= write_pos_ <= cap_
@@ -32,8 +33,9 @@
 class Buffer {
 public:
     static constexpr size_t kMinCapacity = 256;
-    static constexpr size_t kShrinkThreshold = 128 * 1024; // 128KB：读空且超过此容量则缩容
+    static constexpr size_t kShrinkThreshold = 128 * 1024; // 128KB：超过此容量且持续低水位读空才缩容
     static constexpr size_t kShrinkTarget = 16 * 1024;     // 16KB：缩容后的常规目标容量
+    static constexpr uint32_t kShrinkIdleDrains = 64;      // 连续低水位（<= cap_/4）读空此次数后才缩容，防止大包流水线抖动
 
     Buffer() = default;
 
@@ -49,11 +51,13 @@ public:
         : buf_(other.buf_),
           cap_(other.cap_),
           read_pos_(other.read_pos_),
-          write_pos_(other.write_pos_) {
+          write_pos_(other.write_pos_),
+          low_drains_(other.low_drains_) {
         other.buf_ = nullptr;
         other.cap_ = 0;
         other.read_pos_ = 0;
         other.write_pos_ = 0;
+        other.low_drains_ = 0;
     }
 
     Buffer &operator=(Buffer &&other) noexcept {
@@ -63,10 +67,12 @@ public:
             cap_ = other.cap_;
             read_pos_ = other.read_pos_;
             write_pos_ = other.write_pos_;
+            low_drains_ = other.low_drains_;
             other.buf_ = nullptr;
             other.cap_ = 0;
             other.read_pos_ = 0;
             other.write_pos_ = 0;
+            other.low_drains_ = 0;
         }
         return *this;
     }
@@ -154,28 +160,31 @@ public:
         assert(n <= size());
         read_pos_ += n;
         if (read_pos_ == write_pos_) {
+            const size_t peak = write_pos_;
             read_pos_ = 0;
             write_pos_ = 0;
-            maybe_shrink();
+            maybe_shrink(peak);
         }
     }
 
     // 将当前可读长度截断为 new_size（相对于 read_pos_），供超大响应回退使用
     void truncate(size_t new_size) noexcept {
         assert(new_size <= size());
+        const size_t peak = write_pos_;
         write_pos_ = read_pos_ + new_size;
         if (read_pos_ == write_pos_) {
             read_pos_ = 0;
             write_pos_ = 0;
-            maybe_shrink();
+            maybe_shrink(peak);
         }
     }
 
     // 清空当前可读数据并按需缩容
     void clear() noexcept {
+        const size_t peak = write_pos_;
         read_pos_ = 0;
         write_pos_ = 0;
-        maybe_shrink();
+        maybe_shrink(peak);
     }
 
 private:
@@ -196,6 +205,7 @@ private:
             }
             read_pos_ = 0;
             write_pos_ = readable;
+            low_drains_ = 0;
             return;
         }
 
@@ -231,17 +241,28 @@ private:
 
         buf_ = new_buf;
         cap_ = new_cap;
+        low_drains_ = 0;
     }
 
-    // 读空且容量超过 kShrinkThreshold 时缩回 kShrinkTarget，控制高水位后的常驻 RSS
-    void maybe_shrink() noexcept {
-        if (read_pos_ == write_pos_ && cap_ > kShrinkThreshold) {
-            auto *new_buf = static_cast<uint8_t *>(std::malloc(kShrinkTarget));
-            if (new_buf) {
-                std::free(buf_);
-                buf_ = new_buf;
-                cap_ = kShrinkTarget;
-            }
+    // 迟滞缩容：读空且容量超过 kShrinkThreshold 时，仅在连续 kShrinkIdleDrains 次
+    // 峰值用量不超过 cap_ / 4 后才缩回 kShrinkTarget，避免持续大包流水线触发反复分配与缺页。
+    void maybe_shrink(size_t peak_used) noexcept {
+        if (read_pos_ != write_pos_ || cap_ <= kShrinkThreshold) {
+            return;
+        }
+        if (peak_used > cap_ / 4) {
+            low_drains_ = 0;
+            return;
+        }
+        if (++low_drains_ < kShrinkIdleDrains) {
+            return;
+        }
+        auto *new_buf = static_cast<uint8_t *>(std::malloc(kShrinkTarget));
+        if (new_buf) {
+            std::free(buf_);
+            buf_ = new_buf;
+            cap_ = kShrinkTarget;
+            low_drains_ = 0;
         }
     }
 
@@ -249,6 +270,7 @@ private:
     size_t cap_ = 0;
     size_t read_pos_ = 0;
     size_t write_pos_ = 0;
+    uint32_t low_drains_ = 0;
 };
 
 // 向缓冲区尾部追加 len 字节原始二进制数据
