@@ -168,12 +168,17 @@ bool EventLoop::init() {
     }
     listen_watched_ = kPollRead;
     now_ms_ = get_monotonic_msec();
+    io_pool_.init(config_.io_threads);
 
     return true;
 }
 
 const char *EventLoop::poller_name() const noexcept {
     return poller_.backend_name();
+}
+
+size_t EventLoop::io_threads() const noexcept {
+    return io_pool_.num_threads();
 }
 
 void EventLoop::sync_events(Conn *conn) {
@@ -225,54 +230,11 @@ void EventLoop::run() {
 
         // 2. 先处理所有已存在客户端连接的就绪事件，再处理新连接 accept，
         //    避免同一批事件里 close(fd) 后立刻 accept() 复用相同 fd 导致旧事件串台。
-        for (const FiredEvent &fe : fired_events) {
-            if (fe.fd == wakeup_pipe_[0]) {
-                wakeup_ready = true;
-                continue;
-            }
-            if (fe.fd == listen_fd_) {
-                accept_ready = true;
-                continue;
-            }
-            if (fe.fd < 0 || static_cast<size_t>(fe.fd) >= fd2conn_.size()) {
-                continue;
-            }
-            Conn *conn = fd2conn_[static_cast<size_t>(fe.fd)];
-            if (!conn) {
-                continue;
-            }
-
-            // 刷新该连接最近活跃时间，并将其移至空闲链表尾部（复用本轮缓存时钟）
-            conn->last_active_ms = now_ms_;
-            dlist_detach(&conn->idle_node);
-            dlist_insert_before(&idle_list_, &conn->idle_node);
-
-            const uint8_t ready = fe.events;
-            bool did_io = false;
-            if ((ready & kPollRead) && conn->want_read) {
-                did_io = true;
-                handle_read(conn);
-            }
-            // 注意先检查 !conn->want_close 且 conn->want_write：
-            // handle_read() 内部可能已乐观写完响应（want_write 变回 false）或标记关闭
-            if (!conn->want_close && (ready & kPollWrite) && conn->want_write) {
-                did_io = true;
-                handle_write(conn);
-            }
-
-            // 仅在 !did_io 时遇到 kPollHup 才立即销毁，避免客户端 shutdown(SHUT_WR) 时丢尾包
-            if (conn->want_close ||
-                (ready & kPollErr) ||
-                ((ready & kPollHup) && !did_io)) {
-                conn_destroy(conn);
-                continue;
-            }
-
-            // 仅当读写兴趣真正发生变化时才更新内核 Poller
-            sync_events(conn);
-            if (conn->want_close) {
-                conn_destroy(conn);
-            }
+        //    io_threads <= 1 时走单线程直通快路径，零额外数组与屏障开销。
+        if (io_pool_.num_threads() <= 1) {
+            dispatch_fired_single(fired_events, wakeup_ready, accept_ready);
+        } else {
+            dispatch_fired_threaded(fired_events, wakeup_ready, accept_ready);
         }
 
         // 3. 处理唤醒信号与新连接
@@ -364,14 +326,11 @@ void EventLoop::handle_accept() {
     }
 }
 
-void EventLoop::handle_read(Conn *conn) {
-    // 1. 直接向 incoming 尾部预留空间执行单次非阻塞 read()，省去栈缓冲二次拷贝与清零：
-    //    - 空缓冲首次按 16KB 预留，在数千空闲/小包连接下显著压低 RSS 占用；
-    //    - 已有半包残余数据时切至 64KB，提升大包与深度 Pipeline 的单次吞吐效率；
-    //    - 仍只读一次而不死循环到 EAGAIN，防止单个高速灌包客户端饿死其他并发连接。
-    //    同时区分 EINTR 与 EAGAIN：
-    //      - EINTR  : 调用被信号打断，可立即重试；
-    //      - EAGAIN / EWOULDBLOCK : 非阻塞 fd 当前确实无可读数据，正常返回等待下次 poll()。
+// 纯非阻塞读 I/O（线程安全：仅访问传入的独占 Conn*）
+void EventLoop::do_read_io(Conn *conn) {
+    conn->did_io = true;
+    conn->did_read = false;
+
     constexpr size_t kInitialReadChunk = 16 * 1024;
     constexpr size_t kLargeReadChunk = 64 * 1024;
     const size_t chunk = conn->incoming.empty() ? kInitialReadChunk : kLargeReadChunk;
@@ -397,39 +356,14 @@ void EventLoop::handle_read(Conn *conn) {
     }
 
     conn->incoming.commit_write(static_cast<size_t>(rv));
-
-    // 2. 循环调用协议层拆包处理，一次性消费 incoming 中已到达的全部完整请求：
-    //    - 若客户端通过 Pipelining 一次发来 50 条命令，这里会连续处理 50 次并把 50 条响应攒进 outgoing；
-    //    - 若遇到半包，try_one_request 返回 kNeedMore，保留残余字节等待后续 read() 拼齐；
-    //    - 若遇到非法帧/超长帧，返回 kError，标记 want_close 立刻断开该连接且不影响其他客户端。
-    while (true) {
-        const StepResult step = protocol_.try_one_request(conn->incoming, conn->outgoing, store_);
-        if (step == StepResult::kContinue) {
-            continue;
-        }
-        if (step == StepResult::kError) {
-            conn->want_close = true;
-            return;
-        }
-        // StepResult::kNeedMore：剩余字节不足一条完整请求，退出循环等待更多数据
-        break;
-    }
-
-    // 3. 乐观非阻塞写（Optimistic Write）与反压切换：
-    //    先切到“暂停读、等待写”状态，然后不等下一轮 poll(POLLOUT) 直接尝试写一次——
-    //    绝大多数中小响应都能一次写入内核发送缓冲，省掉一整轮 poll() 系统调用开销；
-    //    若大包（如 512KB）未能一次写完，则保持 want_write = true 交由后续 POLLOUT 续传。
-    if (!conn->outgoing.empty()) {
-        conn->want_read = false;
-        conn->want_write = true;
-        handle_write(conn);
-    }
+    conn->did_read = true;
 }
 
-void EventLoop::handle_write(Conn *conn) {
+// 纯非阻塞写 I/O（线程安全：仅访问传入的独占 Conn*）
+void EventLoop::do_write_io(Conn *conn) {
+    conn->did_io = true;
     assert(!conn->outgoing.empty());
 
-    // 执行单次非阻塞 write()（仅在 EINTR 时立即重试）
     ssize_t rv = 0;
     do {
         rv = ::write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
@@ -437,8 +371,7 @@ void EventLoop::handle_write(Conn *conn) {
 
     if (rv < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            // 内核发送缓冲区暂时已满（常见于大包发送或慢客户端），不是错误；
-            // 保持 want_write = true，等待内核腾出空间后由下一轮 poll(POLLOUT) 唤醒续写。
+            // 内核发送缓冲区暂时已满，保持 want_write = true 等待下次 POLLOUT
             return;
         }
         std::fprintf(stderr, "[net] write(fd=%d) 失败: %s\n", conn->fd, std::strerror(errno));
@@ -456,6 +389,184 @@ void EventLoop::handle_write(Conn *conn) {
         conn->want_read = true;
         conn->want_write = false;
     }
+}
+
+// 仅主线程调用：循环拆包并顺序执行 KVStore 命令（保持存储引擎完全无锁）
+void EventLoop::process_conn_requests(Conn *conn) {
+    while (true) {
+        const StepResult step = protocol_.try_one_request(conn->incoming, conn->outgoing, store_);
+        if (step == StepResult::kContinue) {
+            continue;
+        }
+        if (step == StepResult::kError) {
+            conn->want_close = true;
+            return;
+        }
+        // StepResult::kNeedMore：剩余字节不足一条完整请求，退出循环等待更多数据
+        break;
+    }
+}
+
+// 仅主线程调用：单连接收尾（判定销毁或增量同步 Poller 事件）
+void EventLoop::finalize_conn(Conn *conn, uint8_t ready, bool did_io) {
+    // 仅在 !did_io 时遇到 kPollHup 才立即销毁，避免客户端 shutdown(SHUT_WR) 时丢尾包
+    if (conn->want_close ||
+        (ready & kPollErr) ||
+        ((ready & kPollHup) && !did_io)) {
+        conn_destroy(conn);
+        return;
+    }
+
+    // 仅当读写兴趣真正发生变化时才更新内核 Poller
+    sync_events(conn);
+    if (conn->want_close) {
+        conn_destroy(conn);
+    }
+}
+
+// 单线程直通快路径（--io-threads 1）：零批处理队列与线程同步开销
+void EventLoop::dispatch_fired_single(const std::vector<FiredEvent> &fired_events,
+                                      bool &wakeup_ready,
+                                      bool &accept_ready) {
+    for (const FiredEvent &fe : fired_events) {
+        if (fe.fd == wakeup_pipe_[0]) {
+            wakeup_ready = true;
+            continue;
+        }
+        if (fe.fd == listen_fd_) {
+            accept_ready = true;
+            continue;
+        }
+        if (fe.fd < 0 || static_cast<size_t>(fe.fd) >= fd2conn_.size()) {
+            continue;
+        }
+        Conn *conn = fd2conn_[static_cast<size_t>(fe.fd)];
+        if (!conn) {
+            continue;
+        }
+
+        conn->last_active_ms = now_ms_;
+        dlist_detach(&conn->idle_node);
+        dlist_insert_before(&idle_list_, &conn->idle_node);
+
+        const uint8_t ready = fe.events;
+        bool did_io = false;
+        if ((ready & kPollRead) && conn->want_read) {
+            did_io = true;
+            handle_read(conn);
+        }
+        if (!conn->want_close && (ready & kPollWrite) && conn->want_write) {
+            did_io = true;
+            handle_write(conn);
+        }
+
+        finalize_conn(conn, ready, did_io);
+    }
+}
+
+// Stage 4 多线程 I/O 三阶段路径（--io-threads >= 2）：
+//   Phase A：多个 I/O 线程并行 read() 到各自 Conn::incoming
+//   Phase B：主线程单线程顺序解析并执行 KVStore 命令（完全无锁）
+//   Phase C：多个 I/O 线程并行 write() 各自 Conn::outgoing
+void EventLoop::dispatch_fired_threaded(const std::vector<FiredEvent> &fired_events,
+                                        bool &wakeup_ready,
+                                        bool &accept_ready) {
+    active_conns_.clear();
+    read_queue_.clear();
+    write_queue_.clear();
+
+    // 1. 合并同一 fd 的多次事件并去重，确保同一轮每个 Conn* 最多进入一次读/写队列
+    for (const FiredEvent &fe : fired_events) {
+        if (fe.fd == wakeup_pipe_[0]) {
+            wakeup_ready = true;
+            continue;
+        }
+        if (fe.fd == listen_fd_) {
+            accept_ready = true;
+            continue;
+        }
+        if (fe.fd < 0 || static_cast<size_t>(fe.fd) >= fd2conn_.size()) {
+            continue;
+        }
+        Conn *conn = fd2conn_[static_cast<size_t>(fe.fd)];
+        if (!conn) {
+            continue;
+        }
+        if (conn->ready_events == kPollNone) {
+            active_conns_.push_back(conn);
+            conn->last_active_ms = now_ms_;
+            dlist_detach(&conn->idle_node);
+            dlist_insert_before(&idle_list_, &conn->idle_node);
+        }
+        conn->ready_events |= fe.events;
+    }
+
+    for (Conn *conn : active_conns_) {
+        if ((conn->ready_events & kPollRead) && conn->want_read) {
+            read_queue_.push_back(conn);
+        }
+    }
+
+    // 2. Phase A：并行非阻塞读
+    io_pool_.dispatch(read_queue_, &EventLoop::do_read_io);
+
+    // 3. Phase B：主线程单线程无锁执行命令，并构建去重后的写队列
+    for (Conn *conn : read_queue_) {
+        if (!conn->want_close && conn->did_read) {
+            process_conn_requests(conn);
+        }
+    }
+    for (Conn *conn : active_conns_) {
+        if (conn->want_close) {
+            continue;
+        }
+        if (!conn->outgoing.empty() && conn->did_read) {
+            // 乐观写：本轮读到了新请求且生成了响应，直接加入本轮并行写队列
+            conn->want_read = false;
+            conn->want_write = true;
+            write_queue_.push_back(conn);
+        } else if ((conn->ready_events & kPollWrite) && conn->want_write) {
+            write_queue_.push_back(conn);
+        }
+    }
+
+    // 4. Phase C：并行非阻塞写
+    io_pool_.dispatch(write_queue_, &EventLoop::do_write_io);
+
+    // 5. 收尾：清零本轮瞬态字段，在主线程统一销毁连接或更新内核 Poller
+    for (Conn *conn : active_conns_) {
+        const uint8_t ready = conn->ready_events;
+        const bool did_io = conn->did_io;
+        conn->ready_events = kPollNone;
+        conn->did_read = false;
+        conn->did_io = false;
+        finalize_conn(conn, ready, did_io);
+    }
+}
+
+void EventLoop::handle_read(Conn *conn) {
+    do_read_io(conn);
+    if (conn->want_close || !conn->did_read) {
+        conn->did_read = false;
+        return;
+    }
+    conn->did_read = false;
+
+    process_conn_requests(conn);
+    if (conn->want_close) {
+        return;
+    }
+
+    // 乐观非阻塞写：绝大多数中小响应可一次写入内核，省去额外一轮事件等待
+    if (!conn->outgoing.empty()) {
+        conn->want_read = false;
+        conn->want_write = true;
+        do_write_io(conn);
+    }
+}
+
+void EventLoop::handle_write(Conn *conn) {
+    do_write_io(conn);
 }
 
 // 彻底销毁单个客户端连接：
@@ -544,6 +655,9 @@ void EventLoop::drain_wakeup_pipe() {
 
 // 幂等释放所有活跃连接、监听 socket 与唤醒管道，确保异常退出与正常退出均零泄漏
 void EventLoop::cleanup() {
+    // 必须最先停止 I/O 线程池，确保所有辅助线程彻底退出且不再引用任何 Conn*
+    io_pool_.stop();
+
     for (Conn *conn : fd2conn_) {
         if (conn) {
             conn_destroy(conn);

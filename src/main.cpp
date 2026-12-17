@@ -48,6 +48,7 @@ void print_usage(const char *prog) {
         "  --host <ip>               监听的 IPv4 地址（默认：127.0.0.1）\n"
         "  --port <port>             监听端口，范围 1-65535（默认：1234）\n"
         "  --idle-timeout-ms <ms>    空闲连接超时毫秒数（默认：%llu，Ch.12 生效）\n"
+        "  --io-threads <N>          总 I/O 线程数（含主线程，范围 1-64，默认：1）\n"
         "  -h, --help                显示本帮助信息\n",
         prog,
         static_cast<unsigned long long>(k_default_idle_timeout_ms));
@@ -137,6 +138,19 @@ int main(int argc, char **argv) {
             config.idle_timeout_ms = timeout_val;
             continue;
         }
+        if (arg == "--io-threads") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[myredis] 错误：--io-threads 缺少参数值\n");
+                return 1;
+            }
+            uint64_t threads_val = 0;
+            if (!parse_u64(argv[++i], threads_val) || threads_val == 0 || threads_val > 64) {
+                std::fprintf(stderr, "[myredis] 错误：无效的 --io-threads 数值（必须为 1-64 整数）\n");
+                return 1;
+            }
+            config.io_threads = static_cast<size_t>(threads_val);
+            continue;
+        }
 
         std::fprintf(stderr, "[myredis] 错误：未知参数 '%s'（使用 --help 查看帮助）\n", arg.c_str());
         return 1;
@@ -165,11 +179,12 @@ int main(int argc, char **argv) {
     // 5. 打印启动就绪日志并立即 fflush(stdout)：
     //    当 stdout 重定向到管道（例如自动化测试脚本 tests/test_redis.py 拉起子进程）时，
     //    C 标准库会从“行缓冲”退化为“4KB 全缓冲”；若不显式 fflush，测试脚本会一直卡在等待启动日志。
-    std::printf("[myredis] listening on %s:%u (protocol=%s, poller=%s, idle_timeout_ms=%llu)\n",
+    std::printf("[myredis] listening on %s:%u (protocol=%s, poller=%s, io_threads=%zu, idle_timeout_ms=%llu)\n",
                 config.host.c_str(),
                 static_cast<unsigned>(config.port),
                 protocol.name(),
                 loop.poller_name(),
+                loop.io_threads(),
                 static_cast<unsigned long long>(config.idle_timeout_ms));
     std::fflush(stdout);
 

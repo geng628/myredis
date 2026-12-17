@@ -108,13 +108,20 @@ def run_one_scenario(
     bench_bin: str,
     scenario: Dict[str, object],
     soft_nofile: int,
+    io_threads: int,
 ) -> Dict[str, object]:
     """在独立服务端实例上运行单个压测场景并返回 JSON 指标与 RSS。"""
     port = pick_free_port()
     stderr_lines: List[str] = []
 
     proc = subprocess.Popen(
-        [server_bin, "--host", "127.0.0.1", "--port", str(port), "--idle-timeout-ms", "120000"],
+        [
+            server_bin,
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--idle-timeout-ms", "120000",
+            "--io-threads", str(io_threads),
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -164,6 +171,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="myredis 一键基准压测脚本")
     parser.add_argument("--server", default="./build-release/server", help="服务端可执行文件路径")
     parser.add_argument("--bench", default="./build-release/bench_redis", help="压测工具可执行文件路径")
+    parser.add_argument("--io-threads", type=int, default=1, help="服务端总 I/O 线程数（默认：1）")
     parser.add_argument("--label", default="Stage 0 (基线)", help="本轮压测标签")
     args = parser.parse_args()
 
@@ -175,11 +183,11 @@ def main() -> int:
         return 1
 
     soft_nofile = raise_nofile_limit()
-    print(f"=== {args.label} (RLIMIT_NOFILE={soft_nofile}) ===\n", flush=True)
+    print(f"=== {args.label} (io_threads={args.io_threads}, RLIMIT_NOFILE={soft_nofile}) ===\n", flush=True)
 
     results: List[Dict[str, object]] = []
     for scenario in SCENARIOS:
-        data = run_one_scenario(args.server, args.bench, scenario, soft_nofile)
+        data = run_one_scenario(args.server, args.bench, scenario, soft_nofile, args.io_threads)
         results.append(data)
 
     print("| 场景 | QPS | 平均延迟 (μs) | P50 (μs) | P99 (μs) | 延迟粒度 | 服务端 RSS (MB) | 错误数 |")

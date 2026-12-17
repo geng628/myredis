@@ -203,6 +203,62 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 - 集成测试：`Ch.9`（2/2）、`Ch.11`（4/4）、`Ch.12`（3/3）、`Ch.13`（4/4）、`Ch.14`（2/2）全部通过（`Ch.14` `del 2000 成员` `0.07ms`，并发常规命令 `20,440` 次）
 - ASan 冒烟（`Ch.11` + `Ch.13` + `mixed -c 4 -P 64 -n 4000 --idle-conns 20 -r 500`）：`836,981 QPS`、`errors=0`、`exit=0`
 
+## Stage 4：Redis 6.0 风格多线程 I/O（基于 `08b0e68`）
+
+### 改动要点
+
+1. **三阶段并行架构**（`src/net/io_thread_pool.{hpp,cpp}`、`src/net/event_loop.{hpp,cpp}`）：
+   - `Phase A`：多个 I/O 线程并行非阻塞 `read()` 到各自独占的 `Conn::incoming`；
+   - `Phase B`：主线程独自顺序解析并执行 `KVStore` 命令（**存储层完全无锁**）；
+   - `Phase C`：多个 I/O 线程并行非阻塞 `write()` 各自独占的 `Conn::outgoing`。
+   - 每个 `Conn*` 每轮经 `ready_events` 去重后最多分配给一个线程；默认 `--io-threads 1` 走纯单线程直通快路径（零额外队列与屏障开销）。
+2. **缓存行防伪共享 & 混合唤醒**：辅助线程槽位按 `alignas(128)` 对齐（覆盖 Apple Silicon 128B 缓存行）；采用 Dekker `seq_cst` 握手协议在“短自旋”与“条件变量休眠”之间切换（零丢唤醒、空闲 0% CPU）；低并发（`< max(8, 2 * T)`）直接在主线程内联执行。
+3. **CLI 与测试**：`server` 新增 `--io-threads <N>`（1–64，默认 1）并在启动日志打印 `io_threads=N`；`tests/run_bench.py` 支持透传 `--io-threads`；新增 `tests/unit/test_io_threads.cpp`（3 组用例覆盖内联、精确一次并行派发、休眠再唤醒与幂等停机）。
+
+### 真实排障记录：`sample` 抓出 macOS `swtch_pri` 陷阱
+
+初版在 `IoThreadPool` 自旋中调用 `std::this_thread::yield()`（且 `kWorkerSpinLimit=4000` 过短），导致 `--io-threads 4` 在 `GET c=64/P=64/d=128` 下虽然主线程 `write` 采样从 `444` 降至 `155`，但 `std::this_thread::yield()` 触发 macOS `swtch_pri` 内核陷阱高达 **1,739 采样**（远超 `read`+`write` 总和），拖垮整批屏障。
+
+修复：改用 CPU 级 `yield`/`pause` 指令（`cpu_relax()`）替代高频 `std::this_thread::yield()`，将 `kWorkerSpinLimit` 放宽至 `100000`（约 0.25–0.5 ms，覆盖 Phase B 间隙），将并行触发阈值调至 `max(8, 2 * T)` 后：
+- `swtch_pri` 采样骤降：**1,739 → 176（-89.9%）**；
+- `io-threads=4` 标准场景全面回升：`SET 并发` **+21.7%**、`GET 并发` **+27.2%**、`GET Pipeline` **+6.5%**、`idle=500` **+20.0%**、`ZQUERY` **+31.3%**。
+
+### 标准 6 场景对比（`--io-threads 1` vs `--io-threads 4` 修复后）
+
+| 场景 | `T=1` QPS | `T=4` (修复前) QPS | `T=4` (修复后) QPS | `T=1` P99 (μs) | `T=4` (修复后) P99 (μs) | `T=1` vs S0 QPS | RSS (MB) | 错误数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET 单连接 (c=1, P=1) | 71,886 | 74,940 | 73,824 | 23.0 | 29.0 | +4.2% | 3.9 | 0 |
+| SET 并发 (c=16, P=1) | 221,697 | 132,662 | 161,507 | 213.0 | 226.0 | -3.4% | 10.0 | 0 |
+| GET 并发 (c=16, P=1) | 267,472 | 132,323 | 168,261 | 115.0 | 198.0 | +9.7% | 16.7 | 0 |
+| GET Pipeline (c=16, P=64) | **10,282,521** | 5,424,381 | 5,774,508 | **190.0** | 379.0 | **+174.8%** | 17.0 | 0 |
+| GET 高空闲 (c=16, P=1, idle=500) | 251,004 | 134,840 | 161,843 | 135.0 | 215.0 | +89.5% | 4.2 | 0 |
+| ZQUERY (c=16, P=16) | 2,017,402 | 1,283,813 | 1,685,975 | 234.0 | 305.0 | +72.5% | 3.2 | 0 |
+
+### 线程数 `1 / 2 / 4 / 8` 扩展性对照（修复后，串行运行）
+
+| 负载场景 | `T=1` QPS (P99) | `T=2` QPS (P99) | `T=4` QPS (P99) | `T=8` QPS (P99) | `T=2` vs `T=1` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `get_c16_p64_d128` | 9,964,104 (193 μs) | 7,627,195 (257 μs) | 5,526,339 (392 μs) | 11,466,696\* (136 μs) | -23.5% |
+| `get_c64_p64_d128` | 10,472,648 (768 μs) | **10,528,227 (643 μs)** | 7,233,999 (936 μs) | 5,816,789 (1,156 μs) | **+0.5% / P99 -16.3%** |
+| `get_c32_p64_d1024` | 6,069,714 (691 μs) | **6,770,244 (589 μs)** | 4,569,601 (784 μs) | 4,094,864 (861 μs) | **+11.5% / P99 -14.8%** |
+| `get_c32_p64_d4096` | 2,206,981 (1,810 μs) | **2,467,807 (1,588 μs)** | 1,979,957 (1,955 μs) | 1,818,529 (1,999 μs) | **+11.8% / P99 -12.3%** |
+| `get_c64_p64_d4096` | 2,167,689 (3,633 μs) | — | 1,815,604 (3,931 μs) | — | — |
+
+> \* 注：`get_c16_p64_d128` 下 `T=8` 触发了 `threshold_ = max(8, 2 * 8) = 16` 内联保护（每轮就绪连接不足 16，自动走零同步开销路径）。
+
+### 客观结论（与真 Redis 6.0 官方调优原则完全吻合）
+
+1. **何时赚到收益**：在并发足够高且单次载荷较大（`1KB` / `4KB`）时，**`T=2` 全面优于 `T=1`**（吞吐 **+11.5% / +11.8%**，P99 同步降低 **12.3%–16.3%**）。
+2. **为何 `T=4`/`T=8` 在同机 loopback 上回落**：Apple M4 仅 4 个性能大核（P-core），同机 `bench_redis` 自身启动 16–64 个线程争抢 CPU，额外自旋的 I/O 线程溢到能效小核（E-core）后反而拉长同步屏障尾延迟（`stage4_sample.txt` 中 `worker_main` 1,040、`dispatch` 320 采样均为等待彼此对齐的自旋）。
+3. **默认策略**：因此本实现与真 Redis 6.0 保持一致——**默认 `--io-threads 1`**，小包/低并发不开启多线程 I/O，只在多机网络带宽打满、大并发大载荷场景下按物理大核数适度开启（如 `2` 线程）。
+
+### 回归验证状态
+
+- `build-release` 与 `build-asan` **全仓 0 错误、0 警告**
+- `ctest --test-dir build-release` 与 `build-asan`：均 **8/8 通过**（含 `test_io_threads`）
+- `--io-threads 1` 与 `--io-threads 4` 两套 `Ch.9 / 11 / 12 / 13 / 14` 集成测试全部通过（`T=4` 下 `Ch.14` `del 2000 成员` `0.04ms`，并发常规命令 `20,526` 次）
+- ASan 多线程冒烟（`--io-threads 4`，`mixed -c 16 -P 64 -n 16000 -d 1024 --idle-conns 20`）：`errors=0`、`exit=0` 零泄漏零 UB
+
 ---
 
 ## 后续阶段记录（待执行）
@@ -210,5 +266,5 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 - ~~**Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）~~ ✅ 已完成
 - ~~**Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复~~ ✅ 已完成
 - ~~**Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警~~ ✅ 已完成
-- **Stage 4**：RESP2 协议适配与 `redis-benchmark` 对标
-- **Stage 5**：Redis 6.0 风格多线程 I/O 扩展
+- ~~**Stage 4**（原第 5 步）：Redis 6.0 风格多线程 I/O 扩展（并行读写 + 单线程无锁执行）~~ ✅ 已完成
+- **Stage 5**（原第 4 步）：RESP2 协议适配与 `redis-cli` / `redis-benchmark` 对标

@@ -7,6 +7,7 @@
 
 #include "common/common.hpp"
 #include "ds/dlist.hpp"
+#include "net/io_thread_pool.hpp"
 #include "net/poller.hpp"
 
 // ============================================================================
@@ -28,6 +29,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     uint16_t port = 1234;
     uint64_t idle_timeout_ms = k_default_idle_timeout_ms;
+    size_t io_threads = 1; // 总 I/O 线程数（含主线程，默认 1 保持纯单线程零开销）
 };
 
 class EventLoop {
@@ -50,7 +52,21 @@ public:
     // 返回当前生效的 I/O 多路复用后端名称（"kqueue" / "epoll" / "poll"）
     const char *poller_name() const noexcept;
 
+    // 返回当前总 I/O 线程数（含主线程）
+    size_t io_threads() const noexcept;
+
 private:
+    static void do_read_io(Conn *conn);
+    static void do_write_io(Conn *conn);
+    void process_conn_requests(Conn *conn);
+    void finalize_conn(Conn *conn, uint8_t ready, bool did_io);
+    void dispatch_fired_single(const std::vector<FiredEvent> &fired_events,
+                               bool &wakeup_ready,
+                               bool &accept_ready);
+    void dispatch_fired_threaded(const std::vector<FiredEvent> &fired_events,
+                                 bool &wakeup_ready,
+                                 bool &accept_ready);
+
     void sync_events(Conn *conn);
     void handle_accept();
     void handle_read(Conn *conn);
@@ -97,4 +113,10 @@ private:
 
     // Stage 3 时钟缓存：每轮 Poller::wait() 返回后刷新一次，避免热循环中反复调用 clock_gettime
     uint64_t now_ms_ = 0;
+
+    // Stage 4 Redis 6.0 风格多线程 I/O 线程池及跨轮复用的批处理队列
+    IoThreadPool io_pool_;
+    std::vector<Conn *> active_conns_;
+    std::vector<Conn *> read_queue_;
+    std::vector<Conn *> write_queue_;
 };

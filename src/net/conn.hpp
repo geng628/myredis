@@ -31,6 +31,11 @@ struct Conn {
     // 当前已同步到内核 Poller 的监听事件掩码；只有期望掩码变化时才通知内核，节省系统调用
     uint8_t watched_events = kPollNone;
 
+    // Stage 4 多线程 I/O 单轮瞬态字段（用于合并同一 fd 的多次事件并严格去重，每轮结束清零）
+    uint8_t ready_events = kPollNone; // 本轮聚合后的就绪事件掩码
+    bool did_read = false;            // Phase A 是否成功从 socket 读到了新字节（rv > 0）
+    bool did_io = false;              // 本轮是否进入过读或写操作（用于 kPollHup 销毁判定）
+
     // 读/写应用层缓冲区（支撑 TCP 半包重组、粘包拆分、大包分片与 Pipelining 流水线）
     Buffer incoming;
     Buffer outgoing;
