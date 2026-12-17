@@ -1,0 +1,395 @@
+name: CI
+
+# 在推送或向 main / v2 发起 PR 时自动触发，同时支持手动触发
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+    branches: [main, v2]
+  workflow_dispatch:
+
+# 最小权限原则：仅需只读仓库内容
+permissions:
+  contents: read
+
+# 同一分支/PR 的重复触发自动取消旧运行，节省 CI 资源
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Linux 与 macOS 共用的集成/冒烟测试辅助函数（兼容 macOS 自带 Bash 3.2 与 set -euo pipefail）
+# 注意：禁止在此处引入 GitHub Actions 表达式或双冒号 workflow command
+env:
+  CI_HELPERS: |
+    ACTIVE_SERVER_PID=""
+    ACTIVE_SERVER_LOG=""
+    LOG_DUMPED=0
+
+    # 申请本机临时空闲 TCP 端口
+    pick_port() {
+      python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+    }
+
+    # 判断进程是否仍在运行（排除已退出但尚未 wait 回收的僵尸进程 Z）
+    is_pid_alive() {
+      local pid="$1"
+      local state=""
+      state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+      [[ -n "$state" && "$state" != Z* ]]
+    }
+
+    # 有限超时等待服务端输出就绪日志 "listening on"（默认 10 秒）
+    wait_ready() {
+      local pid="$1"
+      local log="$2"
+      local max_ticks="${3:-200}"
+      local i=0
+      for ((i = 0; i < max_ticks; i++)); do
+        if [[ -f "$log" ]] && grep -Fq "listening on" "$log"; then
+          return 0
+        fi
+        if ! is_pid_alive "$pid"; then
+          echo "[ERROR] 服务端在就绪前已退出 (pid=${pid})，日志如下：" >&2
+          cat "$log" >&2 || true
+          LOG_DUMPED=1
+          return 1
+        fi
+        sleep 0.05
+      done
+      echo "[ERROR] 等待服务端就绪超时 (pid=${pid})，日志如下：" >&2
+      cat "$log" >&2 || true
+      LOG_DUMPED=1
+      return 1
+    }
+
+    # 向服务端发送 SIGTERM 并精确校验退出码为 0，超时 10 秒则强制 SIGKILL
+    stop_server() {
+      local pid="$1"
+      local log="$2"
+      local label="${3:-server}"
+      local rc=0
+      local i=0
+
+      if is_pid_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        for ((i = 0; i < 200; i++)); do
+          if ! is_pid_alive "$pid"; then
+            break
+          fi
+          sleep 0.05
+        done
+        if is_pid_alive "$pid"; then
+          echo "[ERROR] ${label} (pid=${pid}) 收到 SIGTERM 后 10s 内未退出，强制 SIGKILL" >&2
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
+      fi
+
+      if wait "$pid"; then
+        rc=0
+      else
+        rc=$?
+      fi
+      ACTIVE_SERVER_PID=""
+
+      if [[ "$rc" -ne 0 ]]; then
+        echo "[ERROR] ${label} 异常退出（退出码=${rc}），服务端日志如下：" >&2
+        cat "$log" >&2 || true
+        LOG_DUMPED=1
+        return 1
+      fi
+      return 0
+    }
+
+    # 兜底清理：确保脚本异常中断时彻底回收后台服务端并清理临时日志
+    cleanup_server() {
+      local exit_rc=$?
+      if [[ -n "$ACTIVE_SERVER_PID" ]]; then
+        kill -TERM "$ACTIVE_SERVER_PID" 2>/dev/null || true
+        local i=0
+        for ((i = 0; i < 40; i++)); do
+          if ! is_pid_alive "$ACTIVE_SERVER_PID"; then
+            break
+          fi
+          sleep 0.05
+        done
+        if is_pid_alive "$ACTIVE_SERVER_PID"; then
+          kill -KILL "$ACTIVE_SERVER_PID" 2>/dev/null || true
+        fi
+        wait "$ACTIVE_SERVER_PID" 2>/dev/null || true
+        ACTIVE_SERVER_PID=""
+      fi
+      if [[ -n "$ACTIVE_SERVER_LOG" ]]; then
+        if [[ "$exit_rc" -ne 0 && "$LOG_DUMPED" -eq 0 && -s "$ACTIVE_SERVER_LOG" ]]; then
+          echo "[ERROR] 异常退出，服务端日志如下：" >&2
+          cat "$ACTIVE_SERVER_LOG" >&2 || true
+        fi
+        rm -f "$ACTIVE_SERVER_LOG"
+        ACTIVE_SERVER_LOG=""
+      fi
+    }
+
+    trap cleanup_server EXIT
+
+    # 后台启动服务端并等待就绪
+    start_server() {
+      local bin="$1"
+      local log="$2"
+      shift 2
+      LOG_DUMPED=0
+      ACTIVE_SERVER_LOG="$log"
+      "$bin" "$@" >"$log" 2>&1 &
+      ACTIVE_SERVER_PID=$!
+      wait_ready "$ACTIVE_SERVER_PID" "$log"
+    }
+
+    # 停止当前服务端并汇总测试命令与服务端退出码，任一失败均打印日志
+    finish_run() {
+      local label="$1"
+      local cmd_rc="$2"
+      local log="$ACTIVE_SERVER_LOG"
+      local pid="$ACTIVE_SERVER_PID"
+      local stop_rc=0
+
+      if stop_server "$pid" "$log" "$label"; then
+        stop_rc=0
+      else
+        stop_rc=$?
+      fi
+
+      if [[ "$cmd_rc" -ne 0 ]]; then
+        echo "[ERROR] ${label} 测试命令失败（退出码=${cmd_rc}）" >&2
+        if [[ "$stop_rc" -eq 0 && "$LOG_DUMPED" -eq 0 ]]; then
+          echo "[ERROR] 服务端日志如下：" >&2
+          cat "$log" >&2 || true
+          LOG_DUMPED=1
+        fi
+      fi
+      rm -f "$log"
+      ACTIVE_SERVER_LOG=""
+
+      if [[ "$cmd_rc" -ne 0 || "$stop_rc" -ne 0 ]]; then
+        return 1
+      fi
+      echo "[PASS] ${label}"
+    }
+
+    # 校验 Release 服务端启动日志包含预期的事件多路复用后端
+    check_poller() {
+      local expected="$1"
+      local port=""
+      local log=""
+      local cmd_rc=0
+      port="$(pick_port)"
+      log="$(mktemp "${RUNNER_TEMP:-/tmp}/myredis-server.XXXXXX")"
+      start_server ./build-release/server "$log" --host 127.0.0.1 --port "$port"
+      cat "$log"
+      set +e
+      grep -Fq "poller=${expected}" "$log"
+      cmd_rc=$?
+      set -e
+      if [[ "$cmd_rc" -ne 0 ]]; then
+        echo "[ERROR] 启动日志未包含 poller=${expected}" >&2
+      fi
+      finish_run "启动日志校验 (poller=${expected})" "$cmd_rc"
+    }
+
+    # 运行 T=4 RESP2 集成/冒烟测试
+    run_resp_t4() {
+      local bin="$1"
+      local label="$2"
+      local port=""
+      local log=""
+      local cmd_rc=0
+      port="$(pick_port)"
+      log="$(mktemp "${RUNNER_TEMP:-/tmp}/myredis-server.XXXXXX")"
+      start_server "$bin" "$log" --host 127.0.0.1 --port "$port" --protocol resp --io-threads 4
+      set +e
+      python3 tests/test_resp.py --no-spawn --host 127.0.0.1 --port "$port"
+      cmd_rc=$?
+      set -e
+      finish_run "$label" "$cmd_rc"
+    }
+
+    # 运行 ASan/UBSan T=4 binary 压测冒烟，校验 JSON 中 errors == 0 且优雅退出码为 0
+    run_asan_bench_smoke() {
+      local label="$1"
+      local port=""
+      local log=""
+      local out=""
+      local cmd_rc=0
+      port="$(pick_port)"
+      log="$(mktemp "${RUNNER_TEMP:-/tmp}/myredis-server.XXXXXX")"
+      start_server ./build-asan/server "$log" --host 127.0.0.1 --port "$port" --io-threads 4
+      set +e
+      out="$(./build-release/bench_redis --host 127.0.0.1 --port "$port" --test mixed -c 8 -P 64 -n 8000 -d 1024 --idle-conns 10 --json)"
+      cmd_rc=$?
+      set -e
+      if [[ -n "$out" ]]; then
+        echo "$out"
+      fi
+      if [[ "$cmd_rc" -eq 0 ]]; then
+        set +e
+        python3 -c 'import json, sys; d = json.loads(sys.argv[1]); err = d.get("errors"); assert type(err) is int and err == 0, f"预期 errors == 0，实际: {d}"' "$out"
+        cmd_rc=$?
+        set -e
+      fi
+      finish_run "$label" "$cmd_rc"
+    }
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cc: gcc
+            cxx: g++
+          - name: clang
+            cc: clang
+            cxx: clang++
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 构建并运行 Release 单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$CXX" --version
+          cmake --version
+          cmake -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build-release -j "$(nproc)"
+          ctest --test-dir build-release --output-on-failure
+
+      - name: 构建并运行 ASan/UBSan 单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build-asan -j "$(nproc)"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-asan --output-on-failure
+
+      - name: 运行 Release 集成测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper_file="${RUNNER_TEMP:-/tmp}/myredis-ci-helpers.sh"
+          printf '%s\n' "$CI_HELPERS" > "$helper_file"
+          source "$helper_file"
+
+          # 1. 验证 Linux 默认使用 epoll 后端
+          check_poller epoll
+
+          # 2. T=1 默认 binary 协议：Ch.9 / 11 / 12 / 13 / 14
+          for ch in 9 11 12 13 14; do
+            python3 tests/test_redis.py --chapter "$ch" --server ./build-release/server
+          done
+
+          # 3. T=4 默认 binary 协议：每章独立实例（Ch.12 必须指定 --idle-timeout-ms 500）
+          for ch in 9 11 12 13 14; do
+            port="$(pick_port)"
+            log="$(mktemp "${RUNNER_TEMP:-/tmp}/myredis-server.XXXXXX")"
+            if [[ "$ch" -eq 12 ]]; then
+              start_server ./build-release/server "$log" --host 127.0.0.1 --port "$port" --io-threads 4 --idle-timeout-ms 500
+            else
+              start_server ./build-release/server "$log" --host 127.0.0.1 --port "$port" --io-threads 4
+            fi
+            set +e
+            python3 tests/test_redis.py --chapter "$ch" --no-spawn --host 127.0.0.1 --port "$port"
+            cmd_rc=$?
+            set -e
+            finish_run "Release T=4 binary Ch.${ch}" "$cmd_rc"
+          done
+
+          # 4. T=1 与 T=4 RESP2 协议
+          python3 tests/test_resp.py --server ./build-release/server
+          run_resp_t4 ./build-release/server "Release T=4 RESP2"
+
+      - name: 运行 ASan/UBSan 多线程冒烟测试
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          helper_file="${RUNNER_TEMP:-/tmp}/myredis-ci-helpers.sh"
+          printf '%s\n' "$CI_HELPERS" > "$helper_file"
+          source "$helper_file"
+
+          run_asan_bench_smoke "ASan T=4 binary 冒烟"
+          run_resp_t4 ./build-asan/server "ASan T=4 RESP2 冒烟"
+
+  macos:
+    name: macOS (Apple Clang)
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 构建并运行 Release 单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++ --version
+          cmake --version
+          cmake -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build-release -j "$(sysctl -n hw.ncpu)"
+          ctest --test-dir build-release --output-on-failure
+
+      - name: 构建并运行 ASan/UBSan 单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build-asan -j "$(sysctl -n hw.ncpu)"
+          # macOS ARM64 ASan 默认不支持 LeakSanitizer，禁止设置 detect_leaks=1
+          ASAN_OPTIONS=halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-asan --output-on-failure
+
+      - name: 运行 Release 集成测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper_file="${RUNNER_TEMP:-/tmp}/myredis-ci-helpers.sh"
+          printf '%s\n' "$CI_HELPERS" > "$helper_file"
+          source "$helper_file"
+
+          # 1. 验证 macOS 默认使用 kqueue 后端
+          check_poller kqueue
+
+          # 2. T=1 默认 binary 协议：Ch.9 / 11 / 12 / 13 / 14
+          for ch in 9 11 12 13 14; do
+            python3 tests/test_redis.py --chapter "$ch" --server ./build-release/server
+          done
+
+          # 3. T=1 与 T=4 RESP2 协议
+          python3 tests/test_resp.py --server ./build-release/server
+          run_resp_t4 ./build-release/server "Release T=4 RESP2"
+
+      - name: 运行 ASan/UBSan 多线程冒烟测试
+        shell: bash
+        env:
+          # macOS ARM64 ASan 默认不支持 LeakSanitizer，禁止设置 detect_leaks=1
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          helper_file="${RUNNER_TEMP:-/tmp}/myredis-ci-helpers.sh"
+          printf '%s\n' "$CI_HELPERS" > "$helper_file"
+          source "$helper_file"
+
+          run_asan_bench_smoke "ASan T=4 binary 冒烟"
+          run_resp_t4 ./build-asan/server "ASan T=4 RESP2 冒烟"
