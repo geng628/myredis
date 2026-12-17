@@ -379,14 +379,67 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 
 ---
 
+## 与原生 Valkey 9.2.2（Redis 开源分支）同口径对标（`valkey-benchmark`）
+
+在 `y7000`（Arch Linux x86_64，i7-13650HX）上安装原生 `valkey 9.2.2`（`valkey-server` / `valkey-cli` / `valkey-benchmark`，仅用于压测，未启用后台服务），以相同 RESP2 协议、相同 `taskset` 物理大核隔离、相同关闭持久化配置进行严格串行对标。
+
+### 对标环境与公平性口径
+
+| 项目 | `myredis` | `Valkey 9.2.2` |
+| :--- | :--- | :--- |
+| 启动模式 | `--protocol resp --io-threads {1,4} --idle-timeout-ms 120000` | `--save "" --appendonly no --protected-mode no --loglevel warning --io-threads {1,4}`（`T=4` 加 `--io-threads-do-reads yes`） |
+| 内存分配器 | `glibc malloc`（Arch Linux 默认） | `jemalloc-5.4.0` |
+| 绑核策略 | 服务端 `taskset -c 0,2,4,6`；压测端 `taskset -c 8-19`、`--threads 8` | 完全一致 |
+| 键空间与预热 | 50,000 键（`-r 50000`）；所有 `GET` 场景前先预填充 300,000 次 `SET` | 完全一致 |
+| 正确性抽检 | `valkey-cli` 20 条命令全通；`d=128`/`d=4096` 抽检 `GET key:000000000001` 长度精确匹配 | 相同 |
+
+> 说明：
+> - 压测期间 `valkey-benchmark` 的 `stderr` 仅输出 1 条无害提示：`WARNING: Could not fetch server CONFIG`（未实现 `CONFIG GET`），无任何连接/协议错误。
+> - **工具计时细节**：实测 `valkey-benchmark --threads 8` 默认按 `250 ms` 周期刷新汇总，短跑（< 1s）会产生明显台阶量化，且末尾收尾周期会拉低最终 `overall` RPS。下表采用长跑 CSV（每项目标约 2.5–6 秒，将收尾影响压低）并同时列出 `avg` / `P50` / `P99` 供交叉验证；非 CSV 稳态抽检值单独附注于表下。
+
+### `valkey-cli` 联调结果
+
+真实 `valkey-cli 9.2.2` 直连 `./build-release/server --protocol resp --io-threads 4` **一次全通**：
+- 基础与键空间：`PING`（`PONG`）、`ECHO`、`SET`、`GET`、`KEYS *`、`DEL`
+- 有序集合与 TTL：`ZADD`、`ZSCORE`、`ZQUERY`、`ZREM`、`PEXPIRE`、`PTTL`
+- 握手兼容：`HELLO 2`、`HELLO 3`（正确返回 `-NOPROTO`）、`COMMAND COUNT`（`0`）、`CLIENT SETNAME`、`SELECT 0`、`QUIT`
+
+### 同口径实测对比表（长跑 CSV，`myredis --protocol resp` vs `valkey-server 9.2.2`）
+
+| 场景（均 `-r 50000`） | 线程 | `myredis` QPS | `Valkey` QPS | `myredis / Valkey` | `avg` (ms) `my`/`vk` | `P99` (ms) `my`/`vk` | `RSS` (MB) `my`/`vk` |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| `GET` (`c=50, P=1, d=128, n=1M`) | `T=1` | 332,557 | 332,557 | **1.00x** | 0.124 / 0.130 | 0.255 / 0.255 | **20.0** / 27.4 (-26.9%) |
+| `GET` (`c=50, P=1, d=128, n=2M`) | `T=4` | **798,085** | 725,426 | **1.10x** | 0.045 / 0.055 | 0.071 / 0.143 | **20.2** / 28.8 (-29.9%) |
+| `SET` (`c=50, P=64, d=128, n=8M`) | `T=1` | **4,555,809** | 1,877,053 | **2.43x** | 0.524 / 1.517 | 1.031 / 2.111 | **20.1** / 27.4 (-26.8%) |
+| `SET` (`c=50, P=64, d=128, n=12M`) | `T=4` | **5,982,054** | 2,394,254 | **2.50x** | 0.391 / 1.211 | 0.463 / 1.599 | **20.1** / 44.5 (-54.8%) |
+| `GET` (`c=50, P=64, d=128, n=10M`) | `T=1` | **4,985,045** | 2,346,316 | **2.12x** | 0.490 / 1.197 | 0.975 / 1.991 | **20.1** / 28.0 (-28.3%) |
+| `GET` (`c=50, P=64, d=128, n=12M`) | `T=4` | **5,979,074** | 3,193,188 | **1.87x** | 0.379 / 0.902 | 0.439 / 1.207 | **20.5** / 29.7 (-30.8%) |
+| `GET` (`c=32, P=64, d=1024, n=5M`) | `T=1` | **2,213,369** | 1,533,742 | **1.44x** | 0.794 / 1.194 | 1.559 / 2.143 | **62.0** / 83.4 (-25.7%) |
+| `GET` (`c=32, P=64, d=1024, n=6M`) | `T=4` | **2,657,219** | 1,993,356 | **1.33x** | 0.618 / 0.861 | 0.687 / 1.143 | **62.5** / 85.0 (-26.5%) |
+| `GET` (`c=32, P=64, d=4096, n=3M`) | `T=1` | **996,347** | 797,872 | **1.25x** | 1.709 / **0.848** | 3.343 / **1.215** | **208.3** / 271.1 (-23.2%) |
+| `GET` (`c=32, P=64, d=4096, n=3M`) | `T=4` | **1,197,605** | 1,088,534 | **1.10x** | 1.202 / **0.813** | 1.511 / **1.191** | **209.3** / 479.7 (-56.4%) |
+| `ZADD` (`c=50, P=16, n=3M`) | `T=1` | **1,196,172** | 920,528 | **1.30x** | 0.578 / 0.758 | 0.615 / 1.127 | **10.5** / 19.9 (-47.1%) |
+| `ZADD` (`c=50, P=16, n=3M`) | `T=4` | **1,328,610** | 1,088,139 | **1.22x** | 0.492 / 0.599 | 0.543 / 1.007 | **10.5** / 21.4 (-50.8%) |
+
+- **非 CSV 稳态抽检（去除末尾 250ms 收尾周期后）**：
+  - `GET c=50, P=64, d=128, T=1`（`n=15M`）：`myredis` 稳态约 **`6.3–6.4M RPS`**（汇总 `5,440,697`） vs `Valkey` 稳态约 **`2.6M RPS`**（汇总 `2,381,216`）。
+  - `GET c=32, P=64, d=4096, T=4`（`n=3M`）：`myredis` 稳态 **`1,449,360 RPS`**（汇总 `1,195,219`，`avg=1.294 ms`） vs `Valkey` 稳态 **`1,317,913 RPS`**（汇总 `1,088,139`，`avg=0.800 ms`）。
+
+### 客观结论（面试如何诚实解读）
+
+1. **小包吞吐与内存优势源自“极简引擎 vs 生产级数据库”**：`myredis` 在 `P=64, d=128` 吞吐约为 `Valkey 9.2.2` 的 **1.87x–2.50x**、RSS 低 **23%–56%**，核心原因并非“比工业级实现更强”，而是 `Valkey` 每条命令都需经过 ACL 鉴权、慢查询/延迟统计、多 DB、LRU/LFU 内存淘汰、AOF/主从复制钩子、Cluster 槽位等生产功能，而 `myredis` 仅保留极简热路径（无持久化、无主从、无 ACL、无多 DB、无内存淘汰）。
+2. **`4KB` 大包延迟 `Valkey` 更稳**：在 `P=64, d=4096` 下虽然 `myredis` 总 RPS 略高（1.10x–1.25x），但 `Valkey` 的平均延迟（**0.813–0.848 ms** vs **1.202–1.709 ms**）与 P99（**1.191–1.215 ms** vs **1.511–3.343 ms**）明显更低，体现出工业级大包缓冲、`jemalloc-5.4.0` 与零多余转译（`myredis` 当前 `RespProtocol` 会先写内部 TLV 再线性转译为 RESP2）的优势。
+3. **验证了协议解耦与多核扩展的真实有效性**：在官方 `valkey-cli` 与 `valkey-benchmark` 下，零报错跑通全部共同命令，且 `P=1 GET` 从 `T=1 333k` 扩展到 `T=4 798k`，与 `Valkey` 同量级并略优。
+
+---
+
 ## 后续阶段记录（待执行）
 
 - ~~**Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）~~ ✅ 已完成
 - ~~**Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复~~ ✅ 已完成
 - ~~**Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警~~ ✅ 已完成
 - ~~**Stage 4**（原第 5 步）：Redis 6.0 风格多线程 I/O 扩展（并行读写 + 单线程无锁执行）~~ ✅ 已完成
-- ~~**Stage 5**（原第 4 步）：RESP2 协议适配与 `redis-cli` / `redis-benchmark` 对标~~ ✅ 协议适配已完成（待后续安装 `redis-cli` / `redis-benchmark` 后补做对标压测）
+- ~~**Stage 5**（原第 4 步）：RESP2 协议适配与 `redis-cli` / `redis-benchmark` 对标~~ ✅ 已完成（见上方「与原生 Valkey 9.2.2 同口径对标」章节）
   - 通过 `RespProtocol`（[`src/protocol/resp_protocol.{hpp,cpp}`](file:///Users/crane/myredis/src/protocol/resp_protocol.hpp)）内部 TLV 线性转译接入 `--protocol resp`（默认仍为 `binary`），**未修改** `KVStore`、`EventLoop` 与 `BinaryProtocol`。
   - 支持 Multi-Bulk 与 Inline 行命令、命令名大小写不敏感、二进制安全、逐字节半包/Pipeline、常用握手命令（`PING`/`ECHO`/`COMMAND`/`HELLO`/`CLIENT`/`SELECT`/`QUIT`）、`KEYS *` 与 `-WRONGTYPE` 错误映射。
-  - 验证：Mac（Apple Clang Release/ASan）与 Linux（GCC 16 Release/ASan、Clang 23 Release）**全部 5 套 0 错误、0 警告**；双端 `ctest` **9/9 通过**（新增 `test_resp`）；`tests/test_resp.py` 5/5 组在 Mac 及 Linux（`T=1`/`T=4`/ASan 多线程）全通过；默认 `binary` 协议 `Ch.9/11/12/13/14` 回归全通过。
-  - 注：当前两台测试机均未安装 `redis-cli` / `redis-benchmark` / `redis-server`，暂未执行与真 Redis 的同口径对标压测。
+  - 验证：Mac（Apple Clang Release/ASan）与 Linux（GCC 16 Release/ASan、Clang 23 Release）**全部 5 套 0 错误、0 警告**；双端 `ctest` **9/9 通过**（新增 `test_resp`）；`tests/test_resp.py` 5/5 组在 Mac 及 Linux（`T=1`/`T=4`/ASan 多线程）全通过；默认 `binary` 协议 `Ch.9/11/12/13/14` 回归全通过；已在 `y7000` 完成原生 `valkey-cli` 20 条命令联调及 `valkey-benchmark` 与 `Valkey 9.2.2` 的 12 组同口径对标。
