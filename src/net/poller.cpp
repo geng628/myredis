@@ -1,6 +1,5 @@
 #include "net/poller.hpp"
 
-#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,6 +8,7 @@
 #include <cstring>
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
+#include <fcntl.h>
 #include <sys/event.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
@@ -21,12 +21,14 @@ namespace {
 constexpr size_t kInitialEventsCap = 256;
 constexpr size_t kMaxEventsCap = 65536;
 
+#if defined(__APPLE__) || defined(__FreeBSD__)
 void set_cloexec(int fd) {
     const int flags = ::fcntl(fd, F_GETFD, 0);
     if (flags >= 0) {
         (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
 }
+#endif
 
 } // namespace
 

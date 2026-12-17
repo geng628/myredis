@@ -2,10 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <new>
 #include <string>
 #include <string_view>
-#include <variant>
+#include <type_traits>
 #include <vector>
 
 #include "common/buffer.hpp"
@@ -32,14 +32,12 @@
 //     移交给后台线程池释放，兼顾了单线程简洁性与长尾延迟平滑。
 // ============================================================================
 
-// Entry 内部存储的值类型标识（数值与 Entry::val 的 std::variant 下标严格一致）
+// Entry 内部存储的值类型标识
 enum EntryType : uint32_t {
-    T_INIT = 0, // 刚分配尚未赋予具体类型的初始占位状态（std::monostate）
+    T_INIT = 0, // 刚分配尚未赋予具体类型的初始占位状态
     T_STR = 1,  // 字符串类型（std::string）
-    T_ZSET = 2, // 有序集合类型（ZSetPtr）
+    T_ZSET = 2, // 有序集合类型（ZSet*）
 };
-static_assert(T_INIT == 0 && T_STR == 1 && T_ZSET == 2,
-              "EntryType 枚举值必须与 Entry::val 的 variant 下标一致");
 
 // ZSet 自定义删除器：自动清空双索引并释放堆上的 ZSet
 struct ZSetDeleter {
@@ -50,23 +48,80 @@ struct ZSetDeleter {
         }
     }
 };
-using ZSetPtr = std::unique_ptr<ZSet, ZSetDeleter>;
 
-// 主哈希表 db_ 中存放的单个键值宿主对象（Stage 3 内存瘦身：144B -> 80B）
+// 标准布局标记联合体（Tagged Union）：
+// 在 Linux Clang 23 + libstdc++ 下，std::unique_ptr（空删除器）与 std::variant 不满足
+// std::is_standard_layout，会对 container_of(offsetof) 触发 -Winvalid-offsetof 告警；
+// 手写轻量 RAII 标记联合体可在 Apple Clang / GCC / Linux Clang 三端同时保持标准布局与同等体积。
+struct EntryValue {
+    EntryType tag = T_INIT;
+    union {
+        std::string str;
+        ZSet *zset;
+    };
+
+    EntryValue() noexcept : tag(T_INIT), zset(nullptr) {}
+    ~EntryValue() noexcept {
+        reset();
+    }
+
+    EntryValue(const EntryValue &) = delete;
+    EntryValue &operator=(const EntryValue &) = delete;
+
+    void reset() noexcept {
+        if (tag == T_STR) {
+            str.~basic_string();
+        } else if (tag == T_ZSET) {
+            ZSetDeleter{}(zset);
+        }
+        tag = T_INIT;
+        zset = nullptr;
+    }
+
+    std::string &emplace_str() {
+        reset();
+        ::new (static_cast<void *>(&str)) std::string();
+        tag = T_STR;
+        return str;
+    }
+
+    ZSet *emplace_zset(ZSet *z) noexcept {
+        reset();
+        zset = z;
+        tag = T_ZSET;
+        return zset;
+    }
+
+    std::string *as_str() noexcept {
+        return tag == T_STR ? &str : nullptr;
+    }
+    const std::string *as_str() const noexcept {
+        return tag == T_STR ? &str : nullptr;
+    }
+    ZSet *as_zset() noexcept {
+        return tag == T_ZSET ? zset : nullptr;
+    }
+    const ZSet *as_zset() const noexcept {
+        return tag == T_ZSET ? zset : nullptr;
+    }
+};
+
+// 主哈希表 db_ 中存放的单个键值宿主对象（macOS 80B / Linux 96B）
 // 说明：
-//   - HNode 置于首成员，满足侵入式 container_of 反推宿主指针；
-//   - 使用 std::variant 按需存放 std::string 或 ZSetPtr，避免每个纯字符串键白占 64B 空 ZSet。
+//   - HNode 置于首成员，且保持标准布局，满足侵入式 container_of 安全反推宿主指针；
+//   - 使用标准布局标记联合体 EntryValue 按需存放 std::string 或 ZSet*，避免白占空 ZSet。
 struct Entry {
-    HNode node;                                             // 16B：侵入式哈希表节点（Ch.8）
-    std::string key;                                        // 24B（libc++）：键名
-    size_t heap_idx = static_cast<size_t>(-1);              // 8B：在 TTL 最小堆中的下标；-1 表示永不过期（Ch.13）
-    std::variant<std::monostate, std::string, ZSetPtr> val; // 32B：按需存字符串或 ZSet 指针
+    HNode node;                                // 16B：侵入式哈希表节点（Ch.8）
+    std::string key;                           // 24B（libc++）/ 32B（libstdc++）：键名
+    size_t heap_idx = static_cast<size_t>(-1); // 8B：在 TTL 最小堆中的下标；-1 表示永不过期（Ch.13）
+    EntryValue val;                            // 32B（libc++）/ 40B（libstdc++）：按需存字符串或 ZSet 指针
 
     uint32_t type() const noexcept {
-        return static_cast<uint32_t>(val.index());
+        return static_cast<uint32_t>(val.tag);
     }
 };
 static_assert(sizeof(Entry) <= 96, "Entry 体积应控制在 96 字节以内（单条 128B 缓存行）");
+static_assert(std::is_standard_layout_v<Entry>, "Entry 必须满足标准布局以安全使用 container_of");
 
 class KVStore {
 public:

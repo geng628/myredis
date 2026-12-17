@@ -112,7 +112,7 @@ bool hnode_same(HNode *lhs, HNode *rhs) {
     return lhs == rhs;
 }
 
-// 同步释放单个 Entry（若持有 ZSetPtr，自定义删除器会自动清空双索引并释放内存）
+// 同步释放单个 Entry（若持有 ZSet，EntryValue 析构器会自动清空双索引并释放内存）
 void entry_del_sync(Entry *ent) {
     delete ent;
 }
@@ -140,8 +140,8 @@ void entry_del_func(void *arg) {
 //   3. 其余小对象直接在主线程同步销毁。
 void entry_del(std::vector<HeapItem> &heap, ThreadPool &tp, Entry *ent) {
     entry_set_ttl(heap, ent, -1);
-    const auto *zp = std::get_if<ZSetPtr>(&ent->val);
-    const bool is_large = zp && *zp && hm_size(&(*zp)->hmap) > k_large_container_size;
+    const ZSet *zp = ent->val.as_zset();
+    const bool is_large = zp && hm_size(&zp->hmap) > k_large_container_size;
     if (is_large) {
         thread_pool_queue(&tp, &entry_del_func, ent);
     } else {
@@ -188,12 +188,12 @@ bool expect_zset(HMap &db, std::string_view key, Buffer &out, ZSet *&out_zset) {
         return true;
     }
     Entry *ent = container_of(node, Entry, node);
-    auto *zp = std::get_if<ZSetPtr>(&ent->val);
-    if (!zp || !*zp) {
+    ZSet *zp = ent->val.as_zset();
+    if (!zp) {
         out_err(out, ERR_BAD_TYP, "expect zset.");
         return false;
     }
-    out_zset = zp->get();
+    out_zset = zp;
     return true;
 }
 
@@ -207,7 +207,7 @@ void do_get(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
         return;
     }
     const Entry *ent = container_of(node, Entry, node);
-    const auto *sp = std::get_if<std::string>(&ent->val);
+    const std::string *sp = ent->val.as_str();
     if (!sp) {
         out_err(out, ERR_BAD_TYP, "not a string value.");
         return;
@@ -219,7 +219,7 @@ void do_set(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     if (HNode *node = hm_lookup(&db, &lk.node, &entry_eq)) {
         Entry *ent = container_of(node, Entry, node);
-        auto *sp = std::get_if<std::string>(&ent->val);
+        std::string *sp = ent->val.as_str();
         if (!sp) {
             out_err(out, ERR_BAD_TYP, "a non-string value exists.");
             return;
@@ -229,7 +229,7 @@ void do_set(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
         Entry *ent = new Entry();
         assign_sv(ent->key, cmd[1]);
         ent->node.hcode = lk.node.hcode;
-        auto &s = ent->val.emplace<std::string>();
+        std::string &s = ent->val.emplace_str();
         assign_sv(s, cmd[2]);
         hm_insert(&db, &ent->node);
     }
@@ -270,17 +270,16 @@ void do_zadd(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
         Entry *ent = new Entry();
         assign_sv(ent->key, cmd[1]);
         ent->node.hcode = lk.node.hcode;
-        auto &zp = ent->val.emplace<ZSetPtr>(new ZSet());
+        zset = ent->val.emplace_zset(new ZSet());
         hm_insert(&db, &ent->node);
-        zset = zp.get();
     } else {
         Entry *ent = container_of(node, Entry, node);
-        auto *zp = std::get_if<ZSetPtr>(&ent->val);
-        if (!zp || !*zp) {
+        ZSet *zp = ent->val.as_zset();
+        if (!zp) {
             out_err(out, ERR_BAD_TYP, "expect zset.");
             return;
         }
-        zset = zp->get();
+        zset = zp;
     }
     const std::string_view name = cmd[3];
     const bool added = zset_insert(zset, name.data(), name.size(), score);
@@ -444,7 +443,7 @@ void KVStore::do_request_v1(const std::vector<std::string_view> &cmd, Response &
             out.status = RES_NX;
             return;
         }
-        const auto *sp = std::get_if<std::string>(&container_of(node, Entry, node)->val);
+        const std::string *sp = container_of(node, Entry, node)->val.as_str();
         if (!sp) {
             out.status = RES_ERR;
             return;
@@ -455,7 +454,7 @@ void KVStore::do_request_v1(const std::vector<std::string_view> &cmd, Response &
         LookupKey lk = make_lookup_key(cmd[1]);
         if (HNode *node = hm_lookup(&db_, &lk.node, &entry_eq)) {
             Entry *ent = container_of(node, Entry, node);
-            auto *sp = std::get_if<std::string>(&ent->val);
+            std::string *sp = ent->val.as_str();
             if (!sp) {
                 out.status = RES_ERR;
                 return;
@@ -465,7 +464,7 @@ void KVStore::do_request_v1(const std::vector<std::string_view> &cmd, Response &
             Entry *ent = new Entry(); // 不存在：新建 Entry 并插入
             assign_sv(ent->key, cmd[1]);
             ent->node.hcode = lk.node.hcode;
-            auto &s = ent->val.emplace<std::string>();
+            std::string &s = ent->val.emplace_str();
             assign_sv(s, cmd[2]);
             hm_insert(&db_, &ent->node);
         }
