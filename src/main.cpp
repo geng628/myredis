@@ -165,10 +165,11 @@ int main(int argc, char **argv) {
     // 5. 打印启动就绪日志并立即 fflush(stdout)：
     //    当 stdout 重定向到管道（例如自动化测试脚本 tests/test_redis.py 拉起子进程）时，
     //    C 标准库会从“行缓冲”退化为“4KB 全缓冲”；若不显式 fflush，测试脚本会一直卡在等待启动日志。
-    std::printf("[myredis] listening on %s:%u (protocol=%s, idle_timeout_ms=%llu)\n",
+    std::printf("[myredis] listening on %s:%u (protocol=%s, poller=%s, idle_timeout_ms=%llu)\n",
                 config.host.c_str(),
                 static_cast<unsigned>(config.port),
                 protocol.name(),
+                loop.poller_name(),
                 static_cast<unsigned long long>(config.idle_timeout_ms));
     std::fflush(stdout);
 

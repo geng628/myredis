@@ -4,6 +4,7 @@
 
 #include "common/buffer.hpp"
 #include "ds/dlist.hpp"
+#include "net/poller.hpp"
 
 // ============================================================================
 // 客户端 TCP 连接上下文（Ch.6 非阻塞状态机 + Ch.12 空闲连接超时节点）
@@ -26,6 +27,9 @@ struct Conn {
     bool want_read = false;
     bool want_write = false;
     bool want_close = false;
+
+    // 当前已同步到内核 Poller 的监听事件掩码；只有期望掩码变化时才通知内核，节省系统调用
+    uint8_t watched_events = kPollNone;
 
     // 读/写应用层缓冲区（支撑 TCP 半包重组、粘包拆分、大包分片与 Pipelining 流水线）
     Buffer incoming;

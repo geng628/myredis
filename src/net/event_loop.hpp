@@ -7,12 +7,14 @@
 
 #include "common/common.hpp"
 #include "ds/dlist.hpp"
+#include "net/poller.hpp"
 
 // ============================================================================
-// 单线程非阻塞事件循环（Ch.1 - Ch.6 可运行底座 + Ch.12/Ch.13 定时器预留钩子）
+// 单线程非阻塞事件循环（Stage 2：基于跨平台 Poller）
 //
 // 设计原则：
-//   - 基于 POSIX poll() 实现，原生兼容 macOS 与 Linux；
+//   - 通过 Poller 抽象在 macOS 使用 kqueue、Linux 使用 epoll（其他 POSIX 兜底 poll），
+//     将事件等待开销从 O(总连接数) 降至 O(活跃连接数)；
 //   - 通过 IProtocol 解耦协议解析，通过 KVStore 接入存储与 TTL 引擎；
 //   - 内置 self-pipe 唤醒通道，确保 SIGINT / SIGTERM 下安全退出且无内存泄漏。
 // ============================================================================
@@ -45,7 +47,11 @@ public:
     // 请求优雅退出（async-signal-safe，可在信号处理函数中直接调用）
     void stop();
 
+    // 返回当前生效的 I/O 多路复用后端名称（"kqueue" / "epoll" / "poll"）
+    const char *poller_name() const noexcept;
+
 private:
+    void sync_events(Conn *conn);
     void handle_accept();
     void handle_read(Conn *conn);
     void handle_write(Conn *conn);
@@ -69,6 +75,11 @@ private:
 
     // self-pipe 唤醒管道：[0] 为读端（加入 poll 监听），[1] 为写端（供 stop() 写入 1 字节唤醒）
     int wakeup_pipe_[2] = {-1, -1};
+
+    // 跨平台 I/O 多路复用器及其内部 fd 已注册事件掩码
+    Poller poller_;
+    uint8_t listen_watched_ = kPollNone;
+    uint8_t wakeup_watched_ = kPollNone;
 
     // 退出请求标志：sig_atomic_t 是 C/POSIX 标准唯一保证在异步信号上下文中读写原子的整型，
     // 配合 volatile 防止编译器把循环条件优化成死循环

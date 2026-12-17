@@ -107,10 +107,58 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 - 集成测试：`Ch.9`（2/2）、`Ch.11`（4/4，Release 与 ASan 双通过）、`Ch.12`（3/3）、`Ch.13`（4/4）、`Ch.14`（2/2）全部通过
 - ASan 压测冒烟（`mixed -c 4 -P 64 -n 4000 --keysize 32 -d 128 -r 500`）与 `client set/get/del` 冒烟：`errors=0`、`exit=0`
 
+## Stage 2：跨平台 `Poller`（macOS `kqueue` / Linux `epoll`）（基于 `e1c7489` + Stage 1，未提交）
+
+### 改动要点
+
+1. **跨平台 `Poller` 抽象**（`src/net/poller.{hpp,cpp}`）：以 Pimpl 封装 macOS/BSD `kqueue`、Linux `epoll`（及通用 `poll` 兜底），统一水平触发（LT）语义，事件等待从 $O(\text{总连接数})$ 降至 $O(\text{活跃连接数})$。
+2. **增量事件同步与防 fd 复用竞态**（`src/net/conn.hpp`、`src/net/event_loop.{hpp,cpp}`）：`Conn::watched_events` 记录内核已注册事件，仅在读写意愿真正变化时提交 `kevent`/`epoll_ctl`；销毁连接前先调用 `poller_.remove()` 再 `::close(fd)`；同批事件先处理已有连接再延迟 `handle_accept()`。
+3. **启动日志与单元测试**（`src/main.cpp`、`tests/unit/test_poller.cpp`）：启动日志新增 `poller=kqueue`；新增 3 组管道单测覆盖读写触发、取消监听、`HUP` 与 fd 复用。
+
+### 6 场景实测对比（独享串行运行）
+
+| 场景 | Stage 1 QPS | Stage 2 QPS | vs S1 QPS | vs S0 QPS | Stage 2 平均 (μs) | Stage 2 P50 (μs) | Stage 1 → 2 P99 (μs) | vs S1 P99 | vs S0 P99 | RSS (MB) | 错误数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET 单连接 (c=1, P=1) | 71,790 | 71,195 | -0.8% | +3.2% | 13.4 | 13.0 | 33.0 → 25.0 | **-24.2%** | +8.7% | 4.4 | 0 |
+| SET 并发 (c=16, P=1) | 262,112 | 249,592 | -4.8% | +8.7% | 63.1 | 59.0 | 108.0 → 165.0 | +52.8% | +6.5% | 11.6 | 0 |
+| GET 并发 (c=16, P=1) | 244,550 | 231,555 | -5.3% | -5.1% | 67.9 | 63.0 | 118.0 → 166.0 | +40.7% | +22.1% | 19.7 | 0 |
+| GET Pipeline (c=16, P=64) | 6,853,595 | 6,309,085 | -7.9% | **+68.6%** | 145.6 | 138.0 | 301.0 → 314.0 | +4.3% | **-42.9%** | 20.0 | 0 |
+| GET 高空闲连接 (c=16, P=1, idle=500) | 125,294 | **239,776** | **+91.4%** | **+81.1%** | 66.0 | 62.0 | 324.0 → **144.0** | **-55.6%** | **-39.0%** | 4.7 | 0 |
+| ZQUERY (c=16, P=16) | 2,120,475 | 2,114,899 | -0.3% | **+80.8%** | 109.2 | 103.0 | 222.0 → 223.0 | +0.5% | **-71.7%** | 2.9 | 0 |
+
+### 补充验证：`idle=2000` 高空闲长连接
+
+| 场景 | QPS | 平均延迟 (μs) | P50 (μs) | P95 (μs) | P99 (μs) | 服务端 RSS (MB) | 错误数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET 高空闲连接 (c=16, P=1, idle=2000) | **233,071** | 67.2 | 66.0 | 102.0 | 135.0 | 4.8 | 0 |
+
+> 关键洞察（典型的真实工程权衡）：在仅 16 条活跃连接且 `idle=0` 的小规模场景下，`poll()` 数组只有 18 项（每项 8B），而 `kqueue` 的 `struct kevent`（32B）与读/写双 filter 切换略重约 5%–8%；但一旦连接数升至 **500～2000**，`kqueue` 完全免疫空闲连接干扰——`idle=0 / 500 / 2000` 吞吐保持 **231k / 239k / 233k QPS** 的水平直线，RSS 仅 **4.8 MB**（对比 `poll` 在 `idle=500` 时已腰斩至 125k）。
+
+### `GET Pipeline (c=16, P=64)` CPU 热点变化（`sample` 2s）
+
+使用 `--test get -c 16 -P 64 -n 15000000 --keysize 32 -d 128 -r 50000` 触发持续负载（6,113,072 QPS），完整报告已保留至 `build-release/stage2_sample.txt`。剔除 4 个休眠后台线程（`__psynch_cvwait` 6,804 采样）后：
+
+| 热点函数 | Stage 1 采样 | Stage 2 采样 | 说明 |
+| :--- | ---: | ---: | :--- |
+| `poll` → `kevent` | 287 | **112 (-61.0%)** | 事件等待系统调用采样大幅下降 |
+| `hm_lookup` | 458 | **508** | 当前**遥遥领先第一大热点** → **Stage 3 目标** |
+| `KVStore::do_request` | 224 | **271** | 字符串命令分支线性比较 → **Stage 3 目标** |
+| `write` / `read` | 277 / 185 | 351 / 178 | 系统调用固有开销 |
+| `Buffer::ensure_writable` | 64 | 73 | 缓冲扩容/紧缩 |
+
+### 回归验证状态
+
+- `build-release` 与 `build-asan` 均成功，Stage 2 修改/新增文件 **0 警告**
+- `ctest --test-dir build-release` 与 `ctest --test-dir build-asan`：均 **7/7 通过**
+- 集成测试：`Ch.9`（2/2）、`Ch.11`（4/4）、`Ch.12`（3/3）、`Ch.13`（4/4）、`Ch.14`（2/2）全部通过（`Ch.14` `del 2000 成员` `0.06ms`，并发常规命令 `20,412` 次）
+- ASan 冒烟（`mixed -c 4 -P 64 -n 4000 --idle-conns 50 -r 500`）：日志确认 `poller=kqueue`，`errors=0`、`exit=0`
+
+---
+
 ## 后续阶段记录（待执行）
 
 - ~~**Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）~~ ✅ 已完成
-- **Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复
+- ~~**Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复~~ ✅ 已完成
 - **Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警
 - **Stage 4**：RESP2 协议适配与 `redis-benchmark` 对标
 - **Stage 5**：Redis 6.0 风格多线程 I/O 扩展

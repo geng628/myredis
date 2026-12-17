@@ -4,7 +4,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -152,7 +151,46 @@ bool EventLoop::init() {
         return false;
     }
 
+    // 5. 初始化跨平台 Poller 并注册唤醒管道读端与监听 socket
+    if (!poller_.init()) {
+        cleanup();
+        return false;
+    }
+    if (!poller_.update(wakeup_pipe_[0], wakeup_watched_, kPollRead)) {
+        cleanup();
+        return false;
+    }
+    wakeup_watched_ = kPollRead;
+
+    if (!poller_.update(listen_fd_, listen_watched_, kPollRead)) {
+        cleanup();
+        return false;
+    }
+    listen_watched_ = kPollRead;
+
     return true;
+}
+
+const char *EventLoop::poller_name() const noexcept {
+    return poller_.backend_name();
+}
+
+void EventLoop::sync_events(Conn *conn) {
+    uint8_t desired = kPollNone;
+    if (conn->want_read) {
+        desired |= kPollRead;
+    }
+    if (conn->want_write) {
+        desired |= kPollWrite;
+    }
+    // 只有期望事件与内核当前已注册事件不同时才提交变更，小包请求通常零变更
+    if (desired != conn->watched_events) {
+        if (!poller_.update(conn->fd, conn->watched_events, desired)) {
+            conn->want_close = true;
+            return;
+        }
+        conn->watched_events = desired;
+    }
 }
 
 void EventLoop::run() {
@@ -161,78 +199,41 @@ void EventLoop::run() {
         return;
     }
 
-    std::vector<struct pollfd> poll_args;
+    // 复用就绪事件数组，不再每轮全量遍历 fd2conn_
+    std::vector<FiredEvent> fired_events;
 
     while (!stop_requested_) {
-        // 1. 组装本轮 poll() 需要监听的 fd 列表
-        poll_args.clear();
-
-        // 下标 0：监听 socket（关注新连接到达）
-        struct pollfd pfd_listen{};
-        pfd_listen.fd = listen_fd_;
-        pfd_listen.events = POLLIN;
-        poll_args.push_back(pfd_listen);
-
-        // 下标 1：内部唤醒管道读端（用于收到停止信号时立即唤醒）
-        struct pollfd pfd_wakeup{};
-        pfd_wakeup.fd = wakeup_pipe_[0];
-        pfd_wakeup.events = POLLIN;
-        poll_args.push_back(pfd_wakeup);
-
-        // 下标 2 起：所有已建立的客户端连接
-        for (Conn *conn : fd2conn_) {
-            if (!conn) {
-                continue;
-            }
-            struct pollfd pfd{};
-            pfd.fd = conn->fd;
-            pfd.events = 0;
-            if (conn->want_read) {
-                pfd.events |= POLLIN;
-            }
-            if (conn->want_write) {
-                pfd.events |= POLLOUT;
-            }
-            poll_args.push_back(pfd);
-        }
-
-        // 2. 阻塞等待任意 fd 就绪，或直到最近一个定时器到期（timeout_ms == -1 表示无限等待）
+        // 1. 阻塞等待活跃 fd 就绪，或直到最近一个定时器到期（timeout_ms == -1 表示无限等待）
         const int32_t timeout_ms = next_timer_ms();
-        const int rv = ::poll(poll_args.data(), static_cast<nfds_t>(poll_args.size()), timeout_ms);
-        if (rv < 0) {
-            if (errno == EINTR) {
-                // EINTR 表示 poll() 被信号（如 SIGINT/SIGTERM）中途打断，并非错误；
-                // 回到 while 头部检查 stop_requested_ 决定退出还是继续下一轮。
-                continue;
-            }
-            std::fprintf(stderr, "[net] poll() 发生错误: %s\n", std::strerror(errno));
+        const int n = poller_.wait(timeout_ms, fired_events);
+        if (n < 0) {
+            std::fprintf(stderr, "[net] %s wait() 发生错误: %s\n", poller_.backend_name(), std::strerror(errno));
             break;
         }
 
-        // 3. 若唤醒管道可读则排空字节，并检查是否已请求退出
-        if (poll_args[1].revents & POLLIN) {
-            drain_wakeup_pipe();
-        }
         if (stop_requested_) {
+            drain_wakeup_pipe();
             break;
         }
 
-        // 4. 接受所有排队中的新连接
-        if (poll_args[0].revents & POLLIN) {
-            handle_accept();
-        }
+        bool wakeup_ready = false;
+        bool accept_ready = false;
 
-        // 5. 处理所有就绪的客户端连接
-        for (size_t i = 2; i < poll_args.size(); ++i) {
-            const short ready = poll_args[i].revents;
-            if (ready == 0) {
+        // 2. 先处理所有已存在客户端连接的就绪事件，再处理新连接 accept，
+        //    避免同一批事件里 close(fd) 后立刻 accept() 复用相同 fd 导致旧事件串台。
+        for (const FiredEvent &fe : fired_events) {
+            if (fe.fd == wakeup_pipe_[0]) {
+                wakeup_ready = true;
                 continue;
             }
-            const int fd = poll_args[i].fd;
-            if (fd < 0 || static_cast<size_t>(fd) >= fd2conn_.size()) {
+            if (fe.fd == listen_fd_) {
+                accept_ready = true;
                 continue;
             }
-            Conn *conn = fd2conn_[static_cast<size_t>(fd)];
+            if (fe.fd < 0 || static_cast<size_t>(fe.fd) >= fd2conn_.size()) {
+                continue;
+            }
+            Conn *conn = fd2conn_[static_cast<size_t>(fe.fd)];
             if (!conn) {
                 continue;
             }
@@ -242,34 +243,46 @@ void EventLoop::run() {
             dlist_detach(&conn->idle_node);
             dlist_insert_before(&idle_list_, &conn->idle_node);
 
+            const uint8_t ready = fe.events;
             bool did_io = false;
-            if ((ready & POLLIN) && conn->want_read) {
+            if ((ready & kPollRead) && conn->want_read) {
                 did_io = true;
                 handle_read(conn);
             }
             // 注意先检查 !conn->want_close 且 conn->want_write：
-            // 上方 handle_read() 内部可能已经乐观写完了全部响应（want_write 变回 false），
-            // 或已因协议错误标记 want_close，此时不应再重复进入 handle_write()。
-            if (!conn->want_close && (ready & POLLOUT) && conn->want_write) {
+            // handle_read() 内部可能已乐观写完响应（want_write 变回 false）或标记关闭
+            if (!conn->want_close && (ready & kPollWrite) && conn->want_write) {
                 did_io = true;
                 handle_write(conn);
             }
 
-            // 连接销毁判定（特别注意 POLLHUP && !did_io 的细节）：
-            //   1. 为什么不能一看到 POLLHUP 就直接关闭连接？
-            //      当客户端发完请求立即关闭写端（shutdown(SHUT_WR)）或关闭连接时，
-            //      内核可能同时上报 POLLIN | POLLHUP，此时接收缓冲区里还有未读完的尾包数据；
-            //      必须先让 handle_read() 把数据读净并回写响应，直到 read() 返回 0 再设 want_close。
-            //   2. 为什么在 !did_io 时遇到 POLLHUP 必须立刻销毁？
-            //      若本轮既没读也没写而内核持续返回 POLLHUP，不清理会导致 poll() 死循环空转 100% CPU。
+            // 仅在 !did_io 时遇到 kPollHup 才立即销毁，避免客户端 shutdown(SHUT_WR) 时丢尾包
             if (conn->want_close ||
-                (ready & (POLLERR | POLLNVAL)) ||
-                ((ready & POLLHUP) && !did_io)) {
+                (ready & kPollErr) ||
+                ((ready & kPollHup) && !did_io)) {
+                conn_destroy(conn);
+                continue;
+            }
+
+            // 仅当读写兴趣真正发生变化时才更新内核 Poller
+            sync_events(conn);
+            if (conn->want_close) {
                 conn_destroy(conn);
             }
         }
 
-        // 6. 处理定时任务（Ch.12 空闲连接清理、Ch.13 TTL 过期键清理）
+        // 3. 处理唤醒信号与新连接
+        if (wakeup_ready) {
+            drain_wakeup_pipe();
+        }
+        if (stop_requested_) {
+            break;
+        }
+        if (accept_ready) {
+            handle_accept();
+        }
+
+        // 4. 处理定时任务（Ch.12 空闲连接清理、Ch.13 TTL 过期键清理）
         process_timers();
     }
 
@@ -338,6 +351,12 @@ void EventLoop::handle_accept() {
         }
         assert(fd2conn_[idx] == nullptr);
         fd2conn_[idx] = conn;
+
+        // 将新连接注册进 Poller（只关注初始读事件）
+        sync_events(conn);
+        if (conn->want_close) {
+            conn_destroy(conn);
+        }
     }
 }
 
@@ -448,6 +467,11 @@ void EventLoop::conn_destroy(Conn *conn) {
         fd2conn_[static_cast<size_t>(fd)] = nullptr;
     }
     dlist_detach(&conn->idle_node);
+    // 必须在 ::close(fd) 之前从内核 Poller 移除注册，防止后续 fd 复用产生竞态
+    if (fd >= 0 && conn->watched_events != kPollNone) {
+        poller_.remove(fd, conn->watched_events);
+        conn->watched_events = kPollNone;
+    }
     if (fd >= 0) {
         ::close(fd);
     }
@@ -524,8 +548,17 @@ void EventLoop::cleanup() {
     fd2conn_.clear();
 
     if (listen_fd_ >= 0) {
+        if (listen_watched_ != kPollNone) {
+            poller_.remove(listen_fd_, listen_watched_);
+            listen_watched_ = kPollNone;
+        }
         ::close(listen_fd_);
         listen_fd_ = -1;
+    }
+
+    if (wakeup_pipe_[0] >= 0 && wakeup_watched_ != kPollNone) {
+        poller_.remove(wakeup_pipe_[0], wakeup_watched_);
+        wakeup_watched_ = kPollNone;
     }
 
     for (int &pfd : wakeup_pipe_) {
@@ -535,4 +568,6 @@ void EventLoop::cleanup() {
             ::close(fd);
         }
     }
+
+    poller_.close();
 }

@@ -58,6 +58,7 @@ find_package(Threads REQUIRED)
 
 # 核心库：按模块拆分，方便 server 与单元测试分别链接
 add_library(myredis_core STATIC
+    src/net/poller.cpp
     src/net/event_loop.cpp
     src/protocol/binary_protocol.cpp
     src/ds/hashtable.cpp
@@ -101,6 +102,7 @@ function(add_unit_test target_name source_file)
 endfunction()
 
 add_unit_test(test_buffer      tests/unit/test_buffer.cpp)
+add_unit_test(test_poller      tests/unit/test_poller.cpp)
 add_unit_test(test_hashtable   tests/unit/test_hashtable.cpp)
 add_unit_test(test_avl         tests/unit/test_avl.cpp)
 add_unit_test(test_zset        tests/unit/test_zset.cpp)
