@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <climits>
@@ -364,9 +365,13 @@ void EventLoop::do_write_io(Conn *conn) {
     conn->did_io = true;
     assert(!conn->outgoing.empty());
 
+    // 单次写事件最多发送 64KB（参考 Valkey NET_MAX_WRITES_PER_EVENT），
+    // 防止大响应连接独占本轮事件循环并改善公平性与尾延迟。
+    constexpr size_t kMaxWritePerEvent = 64 * 1024;
+    const size_t to_write = std::min(conn->outgoing.size(), kMaxWritePerEvent);
     ssize_t rv = 0;
     do {
-        rv = ::write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
+        rv = ::write(conn->fd, conn->outgoing.data(), to_write);
     } while (rv < 0 && errno == EINTR);
 
     if (rv < 0) {

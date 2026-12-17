@@ -1,6 +1,6 @@
 # myredis — 从零手写高性能 C++17 内存键值数据库
 
-> 基于教程 [Build Your Own Redis with C/C++](https://docs.hanzel.top/redis/) 完成全书 **Ch.1–14**，并在其上持续完成 **Stage 0–5（含 Stage 4.1）** 工程化性能优化、跨平台多路复用、多线程 I/O 与 RESP2 协议适配。
+> 基于教程 [Build Your Own Redis with C/C++](https://docs.hanzel.top/redis/) 完成全书 **Ch.1–14**，并在其上持续完成 **Stage 0–5（含 Stage 4.1 / 5.1 / 5.2）** 工程化性能优化、跨平台多路复用、多线程 I/O 与 RESP2 协议适配。
 >
 > 面向 **macOS (Apple Clang)** 与 **Linux (GCC / Clang)**，采用纯 ISO **C++17**（`-Wall -Wextra -Wpedantic`）构建，5 套构建矩阵（Mac Apple Clang Release/ASan、Linux GCC 16 Release/ASan、Linux Clang 23 Release）全部 **0 错误、0 警告**，并通过 **ASan/UBSan** 与 **9 项** C++ 单元测试及黑盒回归验收。
 
@@ -15,14 +15,15 @@
 - **清晰解耦的扩展边界**：
   - `IProtocol` 解耦线协议与存储引擎：默认使用 `BinaryProtocol`，通过 `--protocol resp` 无侵入接入 `RespProtocol`（RESP2），未改动 `KVStore`、`EventLoop` 与 `BinaryProtocol`；
   - `Poller` 解耦 I/O 多路复用后端：以 Pimpl 封装 macOS/BSD `kqueue`、Linux `epoll`（其余 POSIX 平台兜底 `poll`），统一水平触发（LT）语义。
-- **Stage 0–5（含 Stage 4.1）量化演进**：
+- **Stage 0–5（含 Stage 4.1 / 5.1 / 5.2）量化演进**：
   - **Stage 0（基准与度量衡）**：引入 Release `-O3` 构建与独立 C++17 压测工具 `bench_redis` / `run_bench.py`，建立同机隔离 6 场景基线与 `sample` 热点剖面。
   - **Stage 1（零拷贝与游标缓冲）**：以原始内存游标 `Buffer`（`read_pos_` / `write_pos_`）替代 `std::vector<uint8_t>`，消费降至均摊 `O(1)`，支持直接 `read()` 与按需紧缩；请求解析改用复用 `cmd_buf_` 的 `std::string_view` 与 C++17 `std::from_chars`。
   - **Stage 2（跨平台 `Poller`）**：接入 `kqueue` / `epoll` 与 `Conn::watched_events` 增量同步，事件等待从 `O(总连接数)` 降至 `O(活跃连接数)`。
   - **Stage 3（热点与内存布局）**：64 位 8 字节分块哈希（MurmurHash64A 风格）、哈希表负载因子 `8 → 1` 对照调优、命令长度 `switch` 快速分发、事件循环 `now_ms_` 时钟缓存，以及 `Entry` 内存瘦身（macOS `144B → 80B`，`-44.4%`；后在跨平台校验中以标准布局 RAII 标记联合体 `EntryValue` 替换 `std::variant`，三端体积不变且满足 `std::is_standard_layout_v<Entry>`）。
   - **Stage 4（Redis 6.0 风格多线程 I/O）**：三阶段并发（`Phase A` 并行 `read()`、`Phase B` 主线程无锁执行 `KVStore`、`Phase C` 并行 `write()`），辅助线程槽位按 `alignas(128)` 防伪共享，采用 Dekker `seq_cst` 混合自旋/休眠唤醒；低并发（`< max(8, 2 * T)`）主线程内联执行，默认 `--io-threads 1`。
   - **Stage 4.1（迟滞缩容修复缺页风暴）**：`Buffer` 新增 `kShrinkIdleDrains = 64` 迟滞计数，根治 Linux 下 `4KB` 大包多线程流水线的 `mmap`/`munmap` 缺页风暴（`minor-faults` 降幅 `-99.7%`）。
-  - **Stage 5（RESP2 协议适配）**：实现 `RespProtocol`（Multi-Bulk / Inline、命令名大小写不敏感、二进制安全、常用握手命令、内部复用 `tlv_buf_` 线性转译），并补充 `test_resp` 与 `tests/test_resp.py` 验收（两台测试机暂未安装 `redis-cli` / `redis-benchmark`，尚未与真 Redis 对标压测）。
+  - **Stage 5（RESP2 协议适配与 `Valkey 9.2.2` 对标）**：实现 `RespProtocol`（Multi-Bulk / Inline、命令名大小写不敏感、二进制安全、常用握手命令、内部复用 `tlv_buf_` 线性转译），补充 `test_resp` 与 `tests/test_resp.py` 验收，并在 `y7000` 完成原生 `valkey-cli 9.2.2`（Redis 开源分支）20 条命令联调与 `valkey-benchmark` 12 组同口径对标。
+  - **Stage 5.2（`64KB` 单次写上限与 `RESP2 4KB` 排障）**：经 `perf` LBR 排除 `tlv_buf_` 二次拷贝瓶颈（仅 `4.48%` / 实际拷贝 `2.77%`），并用 `TTFB`/`TTLB` 探针定位 `valkey-benchmark` 首包计时口径与单连接整批独占差异；在 `EventLoop::do_write_io` 增加 `kMaxWritePerEvent = 64 * 1024`，小包零回退，`d=4096` 下 `TTLB P99` 在 `T=1` / `T=4` 分别降低 `36.2%` / `34.9%`。
 
 ---
 
@@ -42,7 +43,7 @@
                                          ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  网络事件层 (src/net/)                                                      │
-│  EventLoop (非阻塞 Reactor · 乐观写 · 时钟缓存 now_ms_ · 定时器驱动)         │
+│  EventLoop (非阻塞 Reactor · 乐观写 · 64KB 单次写上限 · 时钟缓存 · 定时器)   │
 │    ├── Poller       : kqueue (macOS/BSD) / epoll (Linux) / poll (兜底)      │
 │    ├── IoThreadPool : Phase A 并行 read() / Phase C 并行 write()            │
 │    │                  alignas(128) 槽位 · Dekker seq_cst 混合唤醒           │
@@ -117,7 +118,7 @@ myredis/
     ├── bench_redis.cpp                 # C++17 独立基准压测客户端（支持 --json 与 --idle-conns）
     ├── run_bench.py                    # 6 场景隔离基准压测脚本（Python 3 标准库）
     ├── test_redis.py                   # 分章黑盒验收脚本（binary 协议）
-    ├── test_resp.py                    # RESP2 黑盒验收脚本（5 组测试）
+    ├── test_resp.py                    # RESP2 黑盒验收脚本（5 组测试，含 >64KB 分片写回）
     └── unit/                           # 9 个独立 C++ 单元测试（通过 ctest 统一运行）
         ├── test_buffer.cpp             # 游标 Buffer 复用、紧缩、扩容与迟滞缩容
         ├── test_resp.cpp               # RESP2 解析、转译、半包与错误映射
@@ -150,7 +151,7 @@ myredis/
 - 支持 **C++17** 且完整实现浮点 `std::from_chars` / `std::to_chars` 的编译器（如 Apple Clang 14+ / GCC 11+ / Clang 14+）
 - **CMake >= 3.16**
 - **Python 3**（仅使用标准库，用于运行集成测试与一键基准脚本）
-- 可选：`redis-cli` / `redis-benchmark`（用于直接交互测试 RESP2 或后续对标压测）
+- 可选：`redis-cli` / `valkey-cli` / `valkey-benchmark`（用于直接交互测试 RESP2 或同口径对标压测）
 
 ### 2. 编译构建
 
@@ -336,7 +337,34 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 > - Stage 3 哈希表负载因子对照（50,000 键，`c=16, P=64`）：`LF` 从 `8` 降至 `1`，`GET Pipeline` 从 `8,167,388` 升至 **`11,187,142 QPS`（`+37.0%`）**，P99 从 `249.0 μs` 降至 `188.0 μs`（`-24.5%`），RSS 仅增 `0.5 MB`（`9.5 → 10.0 MB`，`+5.3%`）。
 > - Stage 4 在 M4 上因仅 4 个 P-core 且同机压测端争抢 CPU，`T=4` 在小包标准场景出现回落；但在大载荷下 **`T=2` 全面优于 `T=1`**：`get_c32_p64_d1024` 从 `6,069,714` 升至 `6,770,244 QPS`（`+11.5%`，P99 `691 → 589 μs`，`-14.8%`），`get_c32_p64_d4096` 从 `2,206,981` 升至 `2,467,807 QPS`（`+11.8%`，P99 `1,810 → 1,588 μs`，`-12.3%`）。
 
-### 3. 三个真实工程排障案例
+### 3. 与原生 `Valkey 9.2.2` 同口径对标（Linux RESP2）
+
+在 `y7000`（i7-13650HX，`taskset` 物理大核隔离，关闭持久化，`-r 50000`，`GET` 前预填充 300k `SET`）上使用原生 `valkey-cli` / `valkey-benchmark 9.2.2` 实测（`valkey-cli` 20 条命令一次全通）：
+
+| 场景（均 `-r 50000`） | 线程 | `myredis` QPS | `Valkey` QPS | `myredis / Valkey` | `avg` (ms) `my`/`vk` | `P99` (ms) `my`/`vk` | `RSS` (MB) `my`/`vk` |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| `GET` (`c=50, P=1, d=128, n=1M`) | `T=1` | 332,557 | 332,557 | **1.00x** | 0.124 / 0.130 | 0.255 / 0.255 | **20.0** / 27.4 (-26.9%) |
+| `GET` (`c=50, P=1, d=128, n=2M`) | `T=4` | **798,085** | 725,426 | **1.10x** | 0.045 / 0.055 | 0.071 / 0.143 | **20.2** / 28.8 (-29.9%) |
+| `SET` (`c=50, P=64, d=128, n=8M`) | `T=1` | **4,555,809** | 1,877,053 | **2.43x** | 0.524 / 1.517 | 1.031 / 2.111 | **20.1** / 27.4 (-26.8%) |
+| `SET` (`c=50, P=64, d=128, n=12M`) | `T=4` | **5,982,054** | 2,394,254 | **2.50x** | 0.391 / 1.211 | 0.463 / 1.599 | **20.1** / 44.5 (-54.8%) |
+| `GET` (`c=50, P=64, d=128, n=10M`) | `T=1` | **4,985,045** | 2,346,316 | **2.12x** | 0.490 / 1.197 | 0.975 / 1.991 | **20.1** / 28.0 (-28.3%) |
+| `GET` (`c=50, P=64, d=128, n=12M`) | `T=4` | **5,979,074** | 3,193,188 | **1.87x** | 0.379 / 0.902 | 0.439 / 1.207 | **20.5** / 29.7 (-30.8%) |
+| `GET` (`c=32, P=64, d=1024, n=5M`) | `T=1` | **2,213,369** | 1,533,742 | **1.44x** | 0.794 / 1.194 | 1.559 / 2.143 | **62.0** / 83.4 (-25.7%) |
+| `GET` (`c=32, P=64, d=1024, n=6M`) | `T=4` | **2,657,219** | 1,993,356 | **1.33x** | 0.618 / 0.861 | 0.687 / 1.143 | **62.5** / 85.0 (-26.5%) |
+| `GET` (`c=32, P=64, d=4096, n=3M`)\* | `T=1` | **996,347** | 797,872 | **1.25x** | 1.709 / 0.848 | 3.343 / 1.215 | **208.3** / 271.1 (-23.2%) |
+| `GET` (`c=32, P=64, d=4096, n=3M`)\* | `T=4` | **1,197,605** | 1,088,534 | **1.10x** | 1.202 / 0.813 | 1.511 / 1.191 | **209.3** / 479.7 (-56.4%) |
+| `ZADD` (`c=50, P=16, n=3M`) | `T=1` | **1,196,172** | 920,528 | **1.30x** | 0.578 / 0.758 | 0.615 / 1.127 | **10.5** / 19.9 (-47.1%) |
+| `ZADD` (`c=50, P=16, n=3M`) | `T=4` | **1,328,610** | 1,088,139 | **1.22x** | 0.492 / 0.599 | 0.543 / 1.007 | **10.5** / 21.4 (-50.8%) |
+
+\* 上述两行 `d=4096` 为 **Stage 5.1 整批直发**数据。**Stage 5.2 加上 `64KB` 单次写上限后**（详见 [docs/benchmarks.md](docs/benchmarks.md) 同参数 A/B 与 Python 9,600 样本 `TTFB`/`TTLB` 探针）：
+- **`T=1`**：`TTLB P99` **`3.373 → 2.151 ms`（`-36.2%`）**（`Valkey T=1` 为 `2.469 ms`），探针 `wall` `0.518 → 0.564 s`（`+8.9%`），`valkey-benchmark` 吞吐仍为 `Valkey` 的 `1.08x`（`830,851` vs `767,352` RPS）；
+- **`T=4`**：`TTLB P99` **`2.352 → 1.531 ms`（`-34.9%`）**，探针 `wall` **`0.421 → 0.409 s`（`-3.0%`）**，`valkey-benchmark` 吞吐 `1,195,219 → 1,196,172` RPS（`+0.1%`）；小包 `d=128` 零回退（`4,980,080 → 4,980,080` RPS）。
+
+> **诚实口径说明**：
+> - `myredis` 在小包 `P=64, d=128` 下吞吐约为 `Valkey` 的 `1.87x–2.50x`、RSS 低 `23%–56%`，核心原因是极简教学内核没有 ACL 鉴权、慢查询/延迟统计、多 DB、LRU/LFU 淘汰、AOF/主从复制与 Cluster 槽位钩子，并非全方位超越工业级数据库。
+> - `valkey-benchmark --threads 8` 默认按 `250 ms` 周期分档刷新汇总，短跑易出现台阶量化；上表采用长跑 CSV，并在 [docs/benchmarks.md](docs/benchmarks.md) 中补充了非 CSV 稳态抽检值。
+
+### 4. 四个真实工程排障案例
 
 1. **macOS `sample` 定位 `swtch_pri` 陷阱（Stage 4）**
    - **定位**：初版 `IoThreadPool` 在自旋中使用 `std::this_thread::yield()`（且 `kWorkerSpinLimit = 4000` 过短），`--io-threads 4` 在 `GET c=64/P=64/d=128` 下虽将主线程 `write` 采样从 `444` 降至 `155`，却触发 macOS `swtch_pri` 内核陷阱高达 **`1,739` 采样**，拖垮整批同步屏障。
@@ -352,6 +380,11 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
    - **定位**：Stage 3 改用 `std::variant` 与带空删除器的 `std::unique_ptr` 瘦身 `Entry` 后，在 Linux `clang++ 23` + `libstdc++` 下不满足 `std::is_standard_layout`，对 `container_of(offsetof)` 报出 **14 条 `-Winvalid-offsetof` 告警**（同步发现 `poller.cpp` 中 `set_cloexec()` 在 Linux `epoll` 分支的 `-Wunused-function`）。
    - **修复**：将 `Entry::val` 改为手写标准布局 RAII 标记联合体 `EntryValue`，并新增 `static_assert(std::is_standard_layout_v<Entry>)` 与 `static_assert(sizeof(Entry) <= 96)`；`set_cloexec()` 以 `#if defined(__APPLE__) || defined(__FreeBSD__)` 精准包裹。
    - **收益**：三端（Apple Clang / GCC / Linux Clang）均满足 **`std::is_standard_layout_v<Entry> == true`**，体积保持不变（**macOS `80B` / Linux `96B`**），5 套构建全部 **0 错误、0 警告**。
+
+4. **Linux `perf` LBR 与 `TTFB`/`TTLB` 拆解 `4KB` 延迟之谜（Stage 5.2）**
+   - **定位**：对标 `Valkey 9.2.2` 时 `d=4096 (c=32, P=64)` 账面延迟偏高（`1.709` vs `0.848 ms`）。先用 `perf` LBR 实测发现：`tlv_buf_` 二次拷贝（`translate_tlv → write_resp_bulk`）合计仅占 **`4.48%`**（热 L1 拷贝 `libc 0x176bc7` 仅 **`2.77%`**），真正大头是冷 200MB 堆内存的首次读取 `out_str`（`28.27%`，其中 `0x176bc7` `26.50%`）与内核发包（`38.27%`）；随后用 `TTFB`/`TTLB` 探针查明，`valkey-benchmark` 按首包回调（`TTFB`）计时，而 `Valkey` 以 `64KB` 分片轮转写回（`TTFB 0.850 ms` vs 整批收齐 `TTLB 2.320 ms`），`myredis` 一口气发整批 `256KB` 导致首包等待与 `P99/P50` 抖动偏大。
+   - **决策与修复**：**放弃**收益极低且破坏分层边界的 `KVStore` 直写重构；改为在 [`src/net/event_loop.cpp`](src/net/event_loop.cpp) 的 `do_write_io` 中增加 `kMaxWritePerEvent = 64 * 1024`，单次写满 64KB 即让出本轮事件循环并切至 `EPOLLOUT` 续写。
+   - **收益**：`T=1` 下 `TTFB` 从 `1.466 / 3.339 ms` 降至 **`0.371 / 0.785 ms`**，`TTLB P99` 从 `3.373` 降至 **`2.151 ms`（`-36.2%`）**（优于 `Valkey` 的 `2.469 ms`），探针 `wall` `+8.9%`；`T=4` 下 `TTLB P99` 从 `2.352` 降至 **`1.531 ms`（`-34.9%`）**，探针 `wall` 反快 **`-3.0%`**，小包 `d=128` 零回退（`4,980,080` RPS）。
 
 ---
 
@@ -381,12 +414,13 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 | **Stage 3** | 64 位分块哈希、`LF=1` 与空桶上限、`Entry` 瘦身（后补 `EntryValue` 标准布局）、时钟缓存、零警告 | ✅ 已完成 |
 | **Stage 4** | Redis 6.0 风格多线程 I/O、`alignas(128)`、Dekker 唤醒与 `swtch_pri` 修复 | ✅ 已完成 |
 | **Stage 4.1** | `Buffer` 迟滞缩容（`kShrinkIdleDrains = 64`），消除 Linux `4KB` 多线程缺页风暴 | ✅ 已完成 |
-| **Stage 5** | RESP2 协议适配（`--protocol resp`）与 `test_resp` / `tests/test_resp.py` 验收 | ✅ 已完成（协议适配已完成；因两台测试机未安装 `redis-cli` / `redis-benchmark` / `redis-server`，暂未与真 Redis 对标压测） |
+| **Stage 5** | RESP2 协议适配（`--protocol resp`）、`test_resp` / `tests/test_resp.py` 与 `Valkey 9.2.2` 对标 | ✅ 已完成（已完成 `valkey-cli` 20 条命令联调及 12 组 `valkey-benchmark` 同口径对标） |
+| **Stage 5.2** | `perf` LBR + `TTFB`/`TTLB` 排障与 `64KB` 单次写上限（`kMaxWritePerEvent`） | ✅ 已完成（`TTLB P99` 降 `34.9%–36.2%`，小包零回退，`>64KB` 分片回归已入 `tests/test_resp.py`） |
 
 ### 后续可选方向
 
-- 在安装 `redis-cli` / `redis-benchmark` / `redis-server` 后补做 RESP2 与真 Redis 的同口径对标压测，并补充双机有线局域网压测；
-- 若需进一步降低 RESP2 序列化开销，可将 `RespProtocol` 的 `tlv_buf_` 线性转译演进为 `IReplyWriter` 直写接口；
+- 在双机有线局域网环境下补测多机压测，进一步验证多线程 I/O 在真实网络带宽打满时的扩展收益；
+- `perf` LBR 实测 `RespProtocol` 的 `tlv_buf_` 线性转译仅占 `4.48%`（实际拷贝 `2.77%`），当前刻意保留零侵入 `IProtocol` 适配器；仅在后续极端 CPU 受限场景下再评估 `IReplyWriter` 直写演进；
 - 扩展 AOF / RDB 持久化（`appendonly` 与 `fsync` 策略）、更多常用命令（如 `MGET`、`HSET`、`ZRANGE`、`EXPIRE`、`SET ... EX NX`）及主从复制。
 
 ---
@@ -418,4 +452,5 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
    - Redis 6.0 风格三阶段并行（并行读 → 主线程无锁执行 → 并行写）如何保证存储层完全无需加锁？`ready_events` 去重如何确保每个 `Conn*` 每轮只归属唯一线程？
    - `IoThreadPool::WorkerSlot` 为何按 `alignas(128)` 而非 `64` 对齐？Dekker `seq_cst` 握手协议如何同时保证“零丢唤醒”与“空闲 0% CPU”？
    - 为什么 `std::this_thread::yield()` 在 macOS 上会触发 `swtch_pri` 陷阱，而改用 `cpu_relax()` 后骤降？为什么服务端仍默认 `--io-threads 1`，以及 `T=4` 在 Linux 收益显著却在 Mac M4 小包同机回环回落的根本原因是什么？
-   - `RespProtocol` 采用“复用 `tlv_buf_` 线性转译”与“重构 `KVStore` 为 `IReplyWriter` 直写”两种方案各有何优劣？在什么场景下值得从前者演进到后者？
+   - `RespProtocol` 采用“复用 `tlv_buf_` 线性转译”与“重构 `KVStore` 为 `IReplyWriter` 直写”两种方案各有何优劣？为什么 `perf` LBR 实测出 `out_str`（`28.27%`）远高于 `translate_tlv → write_resp_bulk`（`4.48%` / `0x176bc7` `2.77%`）后，我们决定不做直写重构？
+   - 为什么 `valkey-benchmark` 在 `P=64, d=4096` 下会呈现 `myredis` 账面延迟高于 `Valkey` 一倍的假象（`TTFB` 首包 vs `TTLB` 整批收齐）？引入 `kMaxWritePerEvent = 64 * 1024` 后，吞吐与尾延迟公平性之间呈现怎样的权衡，为何 `T=4` 几乎零吞吐代价（`wall -3.0%`）而 `T=1` 有小幅代价（`wall +8.9%`）？

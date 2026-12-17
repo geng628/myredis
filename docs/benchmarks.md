@@ -428,18 +428,83 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 ### 客观结论（面试如何诚实解读）
 
 1. **小包吞吐与内存优势源自“极简引擎 vs 生产级数据库”**：`myredis` 在 `P=64, d=128` 吞吐约为 `Valkey 9.2.2` 的 **1.87x–2.50x**、RSS 低 **23%–56%**，核心原因并非“比工业级实现更强”，而是 `Valkey` 每条命令都需经过 ACL 鉴权、慢查询/延迟统计、多 DB、LRU/LFU 内存淘汰、AOF/主从复制钩子、Cluster 槽位等生产功能，而 `myredis` 仅保留极简热路径（无持久化、无主从、无 ACL、无多 DB、无内存淘汰）。
-2. **`4KB` 大包延迟 `Valkey` 更稳**：在 `P=64, d=4096` 下虽然 `myredis` 总 RPS 略高（1.10x–1.25x），但 `Valkey` 的平均延迟（**0.813–0.848 ms** vs **1.202–1.709 ms**）与 P99（**1.191–1.215 ms** vs **1.511–3.343 ms**）明显更低，体现出工业级大包缓冲、`jemalloc-5.4.0` 与零多余转译（`myredis` 当前 `RespProtocol` 会先写内部 TLV 再线性转译为 RESP2）的优势。
+2. **`4KB` 大包延迟差异的后续排查**：在 `P=64, d=4096` 下虽然 `myredis` 总 RPS 略高（1.10x–1.25x），但 `valkey-benchmark` 报出的平均延迟（**0.813–0.848 ms** vs **1.202–1.709 ms**）与 P99（**1.191–1.215 ms** vs **1.511–3.343 ms**）明显低于 `myredis`。该现象已在下方 **Stage 5.2** 中通过 `perf` LBR 与 `TTFB`/`TTLB` 探针排查清楚：主因并非 `tlv_buf_` 二次拷贝（仅占 `4.48%` / 实际拷贝 `2.77%`），而是 `valkey-benchmark` 的首包计时口径与 `Valkey` 单次 `64KB` 切片轮转写回策略差异；已在 Stage 5.2 落地 `64KB` 单次写上限后彻底改善。
 3. **验证了协议解耦与多核扩展的真实有效性**：在官方 `valkey-cli` 与 `valkey-benchmark` 下，零报错跑通全部共同命令，且 `P=1 GET` 从 `T=1 333k` 扩展到 `T=4 798k`，与 `Valkey` 同量级并略优。
 
 ---
 
-## 后续阶段记录（待执行）
+## Stage 5.2：RESP2 4KB 延迟排障与 64KB 单次写上限（基于 `53bfc9e`）
+
+### 1. `perf` LBR 热点排障（排除 `tlv_buf_` 二次拷贝假设）
+
+在 `y7000`（`perf 7.3.9-1`，`kernel.perf_event_paranoid=1`，`taskset` 服务端 `0,2,4,6` / 压测端 `8-19`，`P=64`，`-r 50000`，300k `SET` 预填充）上采集 4 组 `cpu_core/cycles/` 采样与同实例 `perf stat`（吞吐与延迟取自 `perf record` 阶段 CSV，硬件计数器取自同实例 `perf stat` 阶段）：
+
+| 场景 | 吞吐 (RPS) | 平均 / P50 / P99 (ms) | 用户态 / 内核态周期 | 用户态 / 内核态 IPC | 周期/请求 | 用户态未命中/请求 | `minor-faults`（/M） | `VmRSS` |
+| :--- | ---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: |
+| `resp_d128_T1`（`c=50, d=128, n_rec=10M, n_stat=3M`） | 4,977,600 | 0.491 / 0.479 / 0.967 | 71.5% / 28.5% | 2.08 / 1.12 | 757.8 | 1.6 | 102（34.0） | 20,208 kB |
+| `resp_d4096_T1`（`c=32, d=4096, n_rec=2.5M, n_stat=800k`, LBR） | 995,632 | 1.747 / 1.687 / 3.439 | 62.4% / 37.6% | 0.45 / 0.77 | 4,105.6 | 90.7 | 2,331（2,913.8） | 212,968 kB |
+| `resp_d4096_T4`（`c=32, d=4096, n_rec=3M, n_stat=800k`） | 1,194,743 | 1.245 / 1.263 / 1.599 | 81.3% / 18.7% | 0.15 / 0.51 | 12,489.3 | 85.9 | 2,563（3,203.8） | 213,768 kB |
+| `valkey_d4096_T1`（`c=32, d=4096, n_rec=2.5M, n_stat=800k`） | 767,116 | 0.861 / 0.807 / 1.375 | 61.3% / 38.7% | 1.94 / 0.81 | 5,463.0 | 78.1 | 85（106.2） | 277,996 kB |
+
+关键观测：
+- **`resp_d4096_T1` LBR 调用树（2,181 样本，0 丢失）**：
+  - `EventLoop::dispatch_fired_single`（`99.49%`）= `RespProtocol::try_one_request`（`60.07%`）+ `EventLoop::do_write_io`（`38.27%`，平铺 `_copy_from_iter 9.07%`、`clear_pages 8.42%`）；
+  - `KVStore::do_request → do_get`（`44.17%`）内部：`out_str`（冷 200MB 堆内存 → `tlv_buf_`）占 **`28.27%`**（含未解析 `libc.so.6` 偏移 `0x176bc7 26.50%`、`0x176bc9 0.68%`），`hm_lookup` 占 `15.54%`（含 `entry_eq 2.26%`、未解析 `libc.so.6` 偏移 `0x17645d 1.67%`）；
+  - `translate_tlv → write_resp_bulk`（热 L1 `tlv_buf_` → `outgoing`）合计仅占 **`4.48%`**（`write_resp_bulk` 含子调用 `4.39%`，其中未解析 `libc.so.6` 偏移 `0x176bc7` 仅 **`2.77%`**、`self 0.65%`）；`try_one_request` 自身平铺 `10.40%`。
+  - **`out_str` 占比是 `translate_tlv` 的 `6.31x`（只比 `0x176bc7` 为 `9.57x`）**。原因是第一次读冷堆吃满 DRAM 延迟（`90.7` 用户态 cache miss/请求），而二次拷贝源数据仍热在 L1 缓存中。因此**决策：不把 `KVStore` 重构为直写接口**，继续保留零侵入 `IProtocol` 适配器边界。
+- **`valkey_d4096_T1`（2,889 样本）同样受制于冷内存与内核拷贝**：用户态执行 `6,480.4` 指令/请求（`myredis` 仅 `1,148.3` 条，前者为 **`5.64x`**），Top 平铺为未解析 `libc.so.6` 偏移 `0x176bc7 22.10%`、`_copy_from_iter 9.37%`、`clear_pages 7.19%`，`[kernel.kallsyms]` 合计 `36.86%`。
+- **`resp_d4096_T4`（8,332 样本）**：`IoThreadPool::worker_main` 占 `60.52%`（3 个辅助线程各 `20.59% / 20.09% / 19.85%`），主要是在等主线程完成单线程内存受限的查表与拷贝阶段；并行收发仍把 `avg`/`P99` 从 `1.747 / 3.439 ms` 降至 `1.245 / 1.599 ms`。
+- **`minor-faults` 差异附注**：`myredis` 在 `d=4096` 的 `stat` 阶段出现 `2,331 / 2,563` 次 `minor-faults`（`Valkey` 仅 `85` 次），推断与新连接输出缓冲首次跨过 `glibc` 128KB `mmap` 阈值按需分配有关（`Valkey` 由 `jemalloc-5.4.0` 复用内存池）。
+
+### 2. 根因定位：`TTFB`（首包）vs `TTLB`（整批收齐）与 `P` 拐点
+
+因 `y7000` 未安装 `strace`，改用 `valkey-benchmark` 扫 `P` 拐点 + 纯 Python 4 线程 × 8 连接非阻塞探针（`recv(524288)`、`TCP_NODELAY=1`、精确预填全部 50,000 个 4KB key）联合观测：
+
+- **`P` 拐点扫描**（`c=32, d=4096, T=1, n=400k` 短跑，因 250ms 台阶化不采信其 RPS，仅看 `avg`）：
+  - `P = 15 / 16 / 17 / 20 / 32 / 64` 下，`myredis` `avg` 为 `0.435 / 0.479 / 0.497 / 0.563 / 0.889 / 1.777 ms`（`P=16 → 64` 涨 **`3.71x`**，严格线性）；
+  - `Valkey` `avg` 为 `0.554 / 0.618 / 0.650 / 0.616 / 0.867 / 0.959 ms`（`P=16 → 64` 仅涨 **`1.55x`**，超过约 `64–80 KB` 后几乎趋平）；
+  - 探针初测 `c32_P16`（约 `64 KB`）时，双方 `one_shot` 均为 `100.0%`，`myredis T=1` `TTFB / TTLB = 0.572 / 0.573 ms` 快于 `Valkey T=1` `0.631 / 0.631 ms`。
+- **两层机制叠加**：
+  1. `valkey-benchmark`（继承自 `redis-benchmark`）沿用首包计时口径（首次读回调计算 `TTFB`），不等待整批响应收齐（`TTLB`）；
+  2. `Valkey` 遵循 `NET_MAX_WRITES_PER_EVENT`（64KB）按连接轮转写回（`P=64` 时首块中位数 `~75 KB`、`one_shot = 0.0%`），而 `myredis` 原版 `EventLoop::do_write_io` 一口气将 `256 KB` 全部 `::write()` 给内核。因此 `valkey-benchmark` 实际上在拿 `Valkey` 收到前 `~1/3` 批的时间去比 `myredis` 整批发完的时间；公平对比 `TTLB` 时 `myredis` 平均更快，但单连接独占事件循环导致 `P99/P50` 抖动偏大。
+
+### 3. 改动与 A/B 实测（`kMaxWritePerEvent = 64 * 1024`）
+
+- **代码改动**（`src/net/event_loop.cpp`）：补充 `#include <algorithm>`，在 `EventLoop::do_write_io(Conn *conn)` 中将单次 `::write()` 上限截断至 `kMaxWritePerEvent = 64 * 1024`（仅 5 行核心改动）。未发空时保持 `want_read = false, want_write = true` 由 `finalize_conn` 切至 `EPOLLOUT` 下一轮续写；与 `Buffer::maybe_shrink` 完全兼容（分片消费仅推进 `read_pos_`，最终发空时 `peak = write_pos_` 仍大于 `cap_ / 4`，不会误缩容）。
+- **5 组同参数 A/B 实测**（`y7000`，同版本 `g++ 16.2.1` 复编译 `server_base` 与 `server_wcap64` 对标 `valkey-server 9.2.2`；`d=4096, c=32, P=64`，长跑 CSV `T=1 n=2.5M / T=4 n=3M`，Python 探针 20 轮预热 + 300 轮采样 = `9,600` 样本）：
+
+| 版本 | `vb` 吞吐 (RPS) | `vb` `avg / P99` (ms) | `TTFB` `avg / P50 / P99` (ms) | `TTLB` `avg / P50 / P99` (ms) | `TTLB P99/P50` | 首块均 / 中位 (KB) | `one_shot` | 探针 `wall` |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| 原版 `T=1` | 996,029 | 1.806 / 3.543 | 1.466 / 1.403 / 3.339 | 1.484 / 1.414 / 3.373 | 2.39x | 213.5 / 256.6 | 59.9% | 0.518s |
+| **限流 64KB `T=1`** | 830,851 (-16.6%) | **0.495 / 1.087** | **0.371 / 0.338 / 0.785** (-74.7%/-76.5%) | 1.712 / 1.715 / **2.151** (+15.3%/-36.2%) | **1.25x** | 64.1 / 64.0 | 0.0% | 0.564s (+8.9%) |
+| `Valkey 9.2.2 T=1` | 767,352 | 0.851 / 1.079 | 0.850 / 0.855 / 1.179 | 2.320 / 2.329 / 2.469 | 1.06x | 76.9 / 75.9 | 0.0% | 0.746s |
+| 原版 `T=4` | 1,195,219 | 1.204 / 1.559 | 1.200 / 1.031 / 2.351 | 1.202 / 1.033 / 2.352 | 2.28x | 254.7 / 256.6 | 98.2% | 0.421s |
+| **限流 64KB `T=4`** | **1,196,172** (+0.1%) | **0.385 / 0.759** | **0.653 / 0.656 / 1.222** (-45.6%/-48.0%) | 1.246 / 1.262 / **1.531** (+3.7%/-34.9%) | **1.21x** | 106.1 / 64.0 | 2.5% | **0.409s** (-3.0%) |
+
+> 补充：
+> - **小包零回退**：`d=128 (c=50, P=64, n=10M, T=1)` 下原版 `4,980,080 RPS`（`avg/P99 0.491/0.967 ms`）→ 限流 64KB **`4,980,080 RPS`（`+0.0%`，`avg/P99 0.492/0.975 ms`）**。
+> - **仍全面快于 `Valkey T=1`**：限流 64KB `T=1` 相对 `Valkey T=1`：`vb` 吞吐 **`1.08x`**，`TTFB avg/P99` 低 **`-56.4% / -33.4%`**，`TTLB avg/P99` 低 **`-26.2% / -12.9%`**，探针 `wall` 快 **`-24.4%`**。
+> - **工具分档与合并说明**：`valkey-benchmark --threads 8` 按约 `250 ms` 分档取整（5 组时长依次为 `2.51s / 3.01s / 3.26s / 2.51s / 2.51s`），放大了 `T=1` 的账面吞吐降幅；以探针 `wall` 计，`T=1` 实际速度变化为 `-8.2%`，`T=4` 为 `+2.9%`。`T=4` 首块均值 `106.1 KB`（中位 `64.0 KB`、`one_shot=2.5%`）反映多线程并行写时内核偶发在客户端 `recv()` 前合并相邻 64KB 切片。
+
+### 回归验证状态
+
+- **5 套构建全部 0 错误、0 警告（均启用 `-Werror`）**：Mac Apple Clang Release / ASan（不开 `detect_leaks=1`）、Linux `y7000` GCC `16.2.1` Release / ASan（`detect_leaks=1`）、Linux Clang `23.1.5` Release。
+- **单元测试**：Mac Release / ASan `ctest` 均 **9/9 通过**（`8.36s` / `6.39s`）；Linux GCC 16 Release / ASan 均 **9/9 通过**。
+- **后端确认**：Mac `poller=kqueue`（`exit=0`）、Linux `poller=epoll`（`exit=0`）。
+- **默认 `binary` 协议回归**：Mac `T=1` 与 Linux `T=1` / `T=4`（`Ch.12` 显式 `--idle-timeout-ms 500`）下 `Ch.9 / 11 / 12 / 13 / 14` 全部通过（Mac `Ch.14 del 2000 成员 0.04ms`、并发 `20,834` 次；Linux `T=1` `0.21ms` / `26,174` 次、`T=4` `0.09ms` / `15,856` 次）；Mac `binary` 200KB 往返校验通过（`exit=0`）。
+- **`RESP2` 与 `>64KB` 分片写回回归**（`tests/test_resp.py` 5/5 组，含 200KB 单值、`64×4KB` Pipeline 与写空回切读态 `PING`）：Mac 及 Linux 的 Release `T=1`、Release `T=4`、ASan `T=4` 全部通过（服务端退出码均为 `0`）。
+- **ASan/UBSan 多线程冒烟**（`--io-threads 4`, `mixed -c 8 -P 64 -n 8000 -d 1024 --idle-conns 10 --json`）：Mac **`784,227.23 QPS`**、`errors=0`、`exit=0`；Linux（`detect_leaks=1`）**`635,586.94 QPS`**、`errors=0`、`exit=0` 零泄漏零 UB。
+
+---
+
+## 阶段完成总览
 
 - ~~**Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）~~ ✅ 已完成
 - ~~**Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复~~ ✅ 已完成
 - ~~**Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警~~ ✅ 已完成
 - ~~**Stage 4**（原第 5 步）：Redis 6.0 风格多线程 I/O 扩展（并行读写 + 单线程无锁执行）~~ ✅ 已完成
 - ~~**Stage 5**（原第 4 步）：RESP2 协议适配与 `redis-cli` / `redis-benchmark` 对标~~ ✅ 已完成（见上方「与原生 Valkey 9.2.2 同口径对标」章节）
-  - 通过 `RespProtocol`（[`src/protocol/resp_protocol.{hpp,cpp}`](file:///Users/crane/myredis/src/protocol/resp_protocol.hpp)）内部 TLV 线性转译接入 `--protocol resp`（默认仍为 `binary`），**未修改** `KVStore`、`EventLoop` 与 `BinaryProtocol`。
+  - 通过 `RespProtocol`（[`src/protocol/resp_protocol.{hpp,cpp}`](src/protocol/resp_protocol.hpp)）内部 TLV 线性转译接入 `--protocol resp`（默认仍为 `binary`），**未修改** `KVStore`、`EventLoop` 与 `BinaryProtocol`。
   - 支持 Multi-Bulk 与 Inline 行命令、命令名大小写不敏感、二进制安全、逐字节半包/Pipeline、常用握手命令（`PING`/`ECHO`/`COMMAND`/`HELLO`/`CLIENT`/`SELECT`/`QUIT`）、`KEYS *` 与 `-WRONGTYPE` 错误映射。
   - 验证：Mac（Apple Clang Release/ASan）与 Linux（GCC 16 Release/ASan、Clang 23 Release）**全部 5 套 0 错误、0 警告**；双端 `ctest` **9/9 通过**（新增 `test_resp`）；`tests/test_resp.py` 5/5 组在 Mac 及 Linux（`T=1`/`T=4`/ASan 多线程）全通过；默认 `binary` 协议 `Ch.9/11/12/13/14` 回归全通过；已在 `y7000` 完成原生 `valkey-cli` 20 条命令联调及 `valkey-benchmark` 与 `Valkey 9.2.2` 的 12 组同口径对标。
+- ~~**Stage 5.2**：RESP2 `4KB` 延迟排障（`perf` LBR + `TTFB`/`TTLB`）与 `64KB` 单次写上限（`kMaxWritePerEvent = 64 * 1024`）~~ ✅ 已完成（`T=1` / `T=4` 下 `TTLB P99` 分别降 `-36.2%` / `-34.9%`，小包零回退，`tests/test_resp.py` 已补 `>64KB` 分片写回回归）

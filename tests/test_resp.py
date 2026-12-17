@@ -259,7 +259,30 @@ def run_suite(host: str, port: int) -> None:
         for i in range(100):
             cli.cmd("DEL", f"{kp}_{i}")
         cli.cmd("DEL", kp)
-        print("[PASS] RESP2.4 逐字节半包与 100 条 Pipeline")
+
+        # >64KB 分片写回回归（配合 EventLoop kMaxWritePerEvent=64KB）：
+        # 1) 非 64KB 整数倍的单值 200KB 往返
+        kbig = f"{prefix}big200k"
+        big_payload = b"0123456789abcdef" * (200 * 1024 // 16)
+        assert len(big_payload) == 200 * 1024
+        assert cli.cmd("SET", kbig, big_payload) == ("simple", "OK")
+        assert cli.cmd("GET", kbig) == big_payload, "200KB 单值分片写回内容不一致"
+
+        # 2) 64 条 4KB Pipeline 往返（总响应 262,720 字节，触发多轮 64KB 写事件）
+        k4k = f"{prefix}p4k"
+        payload_4k = b"abcd1234" * (4096 // 8)
+        assert len(payload_4k) == 4096
+        assert cli.cmd("SET", k4k, payload_4k) == ("simple", "OK")
+        cli.send_raw(RespClient.encode_cmd("GET", k4k) * 64)
+        for i in range(64):
+            got = cli.read_resp()
+            assert got == payload_4k, f"64x4KB Pipeline 第 {i} 条响应长度/内容异常: {len(got) if isinstance(got, bytes) else got!r}"
+
+        # 3) 写空后确认连接已正确切回读状态
+        assert cli.cmd("PING") == ("simple", "PONG"), ">64KB 写空后回切读态失败"
+        assert cli.cmd("DEL", kbig) == 1
+        assert cli.cmd("DEL", k4k) == 1
+        print("[PASS] RESP2.4 逐字节半包、Pipeline 与 >64KB 分片写回")
 
     # 5. 畸形报文断开连接但不影响健康连接 + QUIT
     with RespClient(host, port) as healthy, RespClient(host, port, timeout=3.0) as bad:
