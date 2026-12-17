@@ -23,6 +23,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 #   - AddressSanitizer (ASan)  : 捕获越界读写、释放后使用（UAF）、重复释放与内存泄漏
 #   - UndefinedBehaviorSanitizer (UBSan) : 捕获空指针解引用、有符号溢出、未对齐访问等未定义行为
 option(ENABLE_ASAN "启用 AddressSanitizer 与 UndefinedBehaviorSanitizer（推荐开发与排错时开启）" OFF)
+option(ENABLE_LTO "在 Release 构建下启用链接期优化 (LTO)" OFF)
 
 # 统一编译告警与调试选项（INTERFACE 库只向链接它的目标传递编译选项，本身不产出库文件）
 add_library(myredis_options INTERFACE)
@@ -30,9 +31,21 @@ target_compile_options(myredis_options INTERFACE
     -Wall       # 开启常用告警
     -Wextra     # 开启额外告警（如未使用的参数、有符号/无符号混比）
     -Wpedantic  # 严格遵循 ISO C++ 标准，拦截非标准编译器扩展（如零长数组）
-    -g          # 保留完整调试符号，便于 lldb / gdb 断点调试与 ASan 还原行号
-    $<$<CONFIG:Debug>:-O0> # Debug 模式下关闭优化，防止变量被优化掉导致无法查看
+    -g          # 保留完整调试符号，便于 lldb / gdb 断点调试与 ASan / sample 还原函数名
+    $<$<CONFIG:Debug>:-O0>       # Debug 模式下关闭优化，防止变量被优化掉导致无法查看
+    $<$<CONFIG:Release>:-O3>     # Release 模式下开启最高级别性能优化，用于真实基准压测
+    $<$<CONFIG:Release>:-DNDEBUG> # Release 模式下关闭 assert 断言开销
 )
+
+if(ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT lto_ok OUTPUT lto_err)
+    if(lto_ok)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    else()
+        message(WARNING "当前工具链不支持 LTO（已忽略 ENABLE_LTO）：${lto_err}")
+    endif()
+endif()
 
 if(ENABLE_ASAN)
     # -fno-omit-frame-pointer 保留栈帧指针，确保 ASan 报错时能打印完整清晰的调用栈
@@ -73,6 +86,10 @@ target_link_libraries(server PRIVATE myredis_core)
 # 命令行调试客户端（支持 Ch.6 Echo / Ch.7-8 V1 / Ch.9-14 TLV）
 add_executable(client src/client.cpp)
 target_link_libraries(client PRIVATE myredis_core)
+
+# C++17 基准压测客户端（用于量化每次性能优化前后的 QPS 与 P50/P95/P99 延迟）
+add_executable(bench_redis tests/bench_redis.cpp)
+target_link_libraries(bench_redis PRIVATE myredis_core)
 
 # 数据结构与运行时独立单元测试（每写完一章即可单独运行验证，配合 ENABLE_ASAN=ON 效果最佳）
 enable_testing()
