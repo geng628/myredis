@@ -153,12 +153,62 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 - 集成测试：`Ch.9`（2/2）、`Ch.11`（4/4）、`Ch.12`（3/3）、`Ch.13`（4/4）、`Ch.14`（2/2）全部通过（`Ch.14` `del 2000 成员` `0.06ms`，并发常规命令 `20,412` 次）
 - ASan 冒烟（`mixed -c 4 -P 64 -n 4000 --idle-conns 50 -r 500`）：日志确认 `poller=kqueue`，`errors=0`、`exit=0`
 
+## Stage 3：哈希表调优、64 位分块哈希、`Entry` 瘦身与时钟缓存（基于 `03ddba1`）
+
+### 改动要点
+
+1. **64 位 8 字节分块哈希**（`src/common/common.hpp`）：以 MurmurHash64A 风格分块哈希替代逐字节 32 位哈希，32 字节 key 循环次数从 32 次降至 4 次，碰撞率更低。
+2. **哈希表默认负载因子 1 + 空桶扫描上限**（`src/ds/hashtable.cpp`）：`k_max_load_factor` 从 `8` 调优为 `1`（对齐真 Redis `dict`），并增加 `k_max_empty_visits = k_rehashing_work * 10`（1280）防止稀疏表连续空桶扫描引起 P99 毛刺；同时支持 `MYREDIS_MAX_LOAD_FACTOR` 编译期覆写做对照实验。
+3. **`Entry` 内存瘦身（`144B → 80B`，-44.4%）**（`src/storage/kv_store.{hpp,cpp}`）：以 `std::variant<std::monostate, std::string, ZSetPtr>` 按需存放字符串或 `ZSet` 指针，消除每个纯字符串键白占 64B 空 `ZSet`，整条 `Entry` 落入 Apple M4 单条 128B 缓存行（实测 `sizeof(Entry)=80`, `sizeof(HNode)=16`, `sizeof(ZSet)=64`, `sizeof(std::string)=24`）。
+4. **命令长度 `switch` 快速分发 + 超大 `keys` 提前止损**（`src/storage/kv_store.cpp`）：按命令长度分流避免逐条线性字符串比较；`cb_keys` 累计载荷超过 `k_max_msg` 立即终止遍历。
+5. **事件循环时钟缓存 & 零警告收口**（`src/net/event_loop.{hpp,cpp}`、`src/ds/zset.cpp`）：每轮 `poller_.wait()` 返回后仅刷新一次 `now_ms_` 供本轮共用；`zset_delete` 改为按指针直接摘除并消除 `zset.cpp:165` 的 `-DNDEBUG` 告警，实现**全仓 0 错误、0 警告**。
+
+### 6 场景实测对比（独享串行运行）
+
+| 场景 | Stage 2 QPS | Stage 3 QPS | vs S2 QPS | vs S0 QPS | Stage 3 平均 (μs) | Stage 3 P50 (μs) | Stage 2 → 3 P99 (μs) | vs S2 P99 | vs S0 P99 | RSS (MB) | 错误数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET 单连接 (c=1, P=1) | 71,195 | 72,081 | +1.2% | +4.5% | 13.3 | 13.0 | 25.0 → **21.0** | **-16.0%** | -8.7% | **3.8** | 0 |
+| SET 并发 (c=16, P=1) | 249,592 | 230,081 | -7.8% | +0.2% | 68.8 | 64.0 | 165.0 → 148.0 | **-10.3%** | -4.5% | **10.0** | 0 |
+| GET 并发 (c=16, P=1) | 231,555 | **273,582** | **+18.1%** | **+12.2%** | 57.9 | 57.0 | 166.0 → **101.0** | **-39.2%** | **-25.7%** | **16.7** | 0 |
+| **GET Pipeline (c=16, P=64)** | 6,309,085 | **10,934,419** | **+73.3%** | **+192.2%** | 83.6 | 75.0 | 314.0 → **177.0** | **-43.6%** | **-67.8%** | **17.0** | 0 |
+| **GET 高空闲连接 (c=16, P=1, idle=500)** | 239,776 | **263,247** | **+9.8%** | **+98.8%** | 60.0 | 59.0 | 144.0 → **110.0** | **-23.6%** | **-53.4%** | **4.2** | 0 |
+| ZQUERY (c=16, P=16) | 2,114,899 | **2,174,338** | +2.8% | **+85.9%** | 109.0 | 101.0 | 223.0 → **217.0** | -2.7% | **-72.5%** | 3.2 | 0 |
+
+### 哈希表负载因子对照实验（50,000 键，c=16，P=64，独立构建复测）
+
+| 负载因子 (`LF`) | `SET` Pipeline QPS | `GET` Pipeline QPS | `GET` batch P99 (μs) | 50k 键 RSS (MB) |
+| :---: | ---: | ---: | ---: | ---: |
+| **1（默认）** | 6,370,923 | **11,187,142** | **188.0** | 10.0 |
+| 2 | 5,942,940 | 10,286,249 | 192.0 | 9.8 |
+| 4 | 6,135,612 | 9,113,382 | 209.0 | 9.6 |
+| 8（原教程值） | 6,024,081 | 8,167,388 | 249.0 | 9.5 |
+
+> 结论：将负载因子从 `8` 降到 `1`，仅多占 **0.5 MB（+5.3%）** 桶数组内存，换来 `GET Pipeline` 从 **8.17M 飙升至 11.19M QPS（+37.0%）**、`P99` 从 **249.0 μs 降至 188.0 μs（-24.5%）**，呈极其平滑的单调收益曲线。
+
+### `GET Pipeline (c=16, P=64)` CPU 热点变化（`sample` 2s）
+
+使用 `--test get -c 16 -P 64 -n 25000000 --keysize 32 -d 128 -r 50000` 触发持续负载（**10,189,051 QPS**），完整报告已保留至 `build-release/stage3_sample.txt`。剔除 4 个休眠后台线程（`__psynch_cvwait` 6,860 采样）后：
+
+| 热点函数 | Stage 2 采样 (6.11M QPS) | Stage 3 采样 (10.19M QPS) | 说明 |
+| :--- | ---: | ---: | :--- |
+| `hm_lookup` | 508 | **342 (-32.7%)** | 按每百万 QPS 折算开销降幅近 **60%** |
+| `KVStore::do_request` | 271 | **75 (-72.3%)** | 按命令长度 `switch` 分流大幅削减比较开销 |
+| `write` / `read` / `kevent` | 351 / 178 / 112 | **444 / 266 / 150** | 用户态已基本榨干，**系统调用现已成为第一大瓶颈（合计 860 采样）** |
+| `Buffer::ensure_writable` | 73 | 137 | 千万 QPS 下写入频次剧增 |
+
+### 回归验证状态
+
+- `build-release` 与 `build-asan` **全仓 0 错误、0 警告**（既有 `src/ds/zset.cpp:165` 告警已消除）
+- `ctest --test-dir build-release` 与 `build-asan`：均 **7/7 通过**（含新增 `test_hashtable` 极度稀疏表 rehash 空桶扫描上限用例）
+- 集成测试：`Ch.9`（2/2）、`Ch.11`（4/4）、`Ch.12`（3/3）、`Ch.13`（4/4）、`Ch.14`（2/2）全部通过（`Ch.14` `del 2000 成员` `0.07ms`，并发常规命令 `20,440` 次）
+- ASan 冒烟（`Ch.11` + `Ch.13` + `mixed -c 4 -P 64 -n 4000 --idle-conns 20 -r 500`）：`836,981 QPS`、`errors=0`、`exit=0`
+
 ---
 
 ## 后续阶段记录（待执行）
 
 - ~~**Stage 1**：游标 Buffer（`read_pos` / `write_pos` + 按需紧缩 + 空闲缩容）+ `std::string_view` 零拷贝解析（`parse_req`、`LookupKey`、`std::from_chars`）~~ ✅ 已完成
 - ~~**Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复~~ ✅ 已完成
-- **Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警
+- ~~**Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警~~ ✅ 已完成
 - **Stage 4**：RESP2 协议适配与 `redis-benchmark` 对标
 - **Stage 5**：Redis 6.0 风格多线程 I/O 扩展

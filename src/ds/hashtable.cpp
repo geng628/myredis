@@ -46,8 +46,12 @@
 // ============================================================================
 namespace {
 
-constexpr size_t k_max_load_factor = 8;   // 负载因子阈值：newer.size >= 桶数 * 8 时触发扩容
-constexpr size_t k_rehashing_work = 128;  // 每次操作最多搬迁的节点数
+#ifndef MYREDIS_MAX_LOAD_FACTOR
+#define MYREDIS_MAX_LOAD_FACTOR 1
+#endif
+constexpr size_t k_max_load_factor = MYREDIS_MAX_LOAD_FACTOR; // Stage 3：默认负载因子 1（对齐真 Redis dict），支持编译期对照实验
+constexpr size_t k_rehashing_work = 128;                      // 每次操作最多搬迁的节点数
+constexpr size_t k_max_empty_visits = k_rehashing_work * 10;  // 参考 Redis dictRehash，限制单次空桶扫描上限以平稳 P99
 
 // ---------------------------------------------------------------------------
 // 单表操作（h_*）
@@ -105,19 +109,27 @@ void hm_trigger_rehashing(HMap *hmap) {
 }
 
 void hm_help_rehashing(HMap *hmap) {
-    // TODO: 从 older 的 migrate_pos 开始，最多搬 k_rehashing_work 个节点到 newer；
-    //       older.size == 0 时 free(older.tab) 并重置 older = HTab{}
+    // 快路径：无正在进行中的迁移时立刻返回
+    if (!hmap->older.tab) {
+        return;
+    }
+    // 从 older 的 migrate_pos 开始，最多搬 k_rehashing_work 个节点、最多跳过 k_max_empty_visits 个空桶
     size_t nwork = 0;
+    size_t empty_visits = 0;
     while (nwork < k_rehashing_work && hmap->older.size > 0) {
+        assert(hmap->migrate_pos <= hmap->older.mask);
         HNode **from = &hmap->older.tab[hmap->migrate_pos];
         if (!*from) {
             hmap->migrate_pos++;
+            if (++empty_visits >= k_max_empty_visits) {
+                break;
+            }
             continue;
         }
         h_insert(&hmap->newer, h_detach(&hmap->older, from));
         nwork++;
     }
-    if (hmap->older.size == 0 && hmap->older.tab) {
+    if (hmap->older.size == 0) {
         free(hmap->older.tab);
         hmap->older = HTab{};
     }

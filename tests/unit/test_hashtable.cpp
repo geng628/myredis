@@ -363,6 +363,52 @@ void test_clear_and_reuse() {
     std::cout << "[PASS] " << kCase << "\n";
 }
 
+// 用例 5：验证极度稀疏的哈希表在触发 rehash 空桶上限后仍不丢键、无死循环
+void test_sparse_rehash_empty_visits() {
+    const char *kCase = "极度稀疏表渐进式 rehash 与空桶扫描上限";
+    std::vector<std::unique_ptr<KVNode>> pool;
+    HMapGuard guard;
+
+    constexpr uint64_t kTotal = 4096;
+    constexpr uint64_t kKeep = 16;
+    for (uint64_t i = 0; i < kTotal; ++i) {
+        KVNode *n = make_node(pool, i, i + 100, hash_u64(i));
+        hm_insert(&guard.map, &n->node);
+    }
+    // 删掉绝大部分节点，仅留 16 个旧键制造极度稀疏桶分布
+    for (uint64_t i = kKeep; i < kTotal; ++i) {
+        HNode *removed = delete_key(guard.map, i, hash_u64(i));
+        CHECK_TRUE(kCase, removed != nullptr, "删除旧键失败 key=" << i);
+    }
+    CHECK_TRUE(kCase, hm_size(&guard.map) == kKeep,
+               "删除后预期 hm_size=" << kKeep << "，实际=" << hm_size(&guard.map));
+
+    // 插入一批新键并反复查删，推进可能存在的稀疏迁移
+    for (uint64_t i = 10000; i < 12048; ++i) {
+        KVNode *n = make_node(pool, i, i + 1, hash_u64(i));
+        hm_insert(&guard.map, &n->node);
+    }
+    for (uint64_t i = 10000; i < 12048; i += 2) {
+        HNode *removed = delete_key(guard.map, i, hash_u64(i));
+        CHECK_TRUE(kCase, removed != nullptr, "删除新键失败 key=" << i);
+    }
+
+    // 校验 16 个旧键与 1024 个奇数新键全部完好
+    for (uint64_t i = 0; i < kKeep; ++i) {
+        HNode *hit = lookup_key(guard.map, i, hash_u64(i));
+        CHECK_TRUE(kCase, hit != nullptr && container_of(hit, KVNode, node)->val == i + 100,
+                   "稀疏迁移后旧键丢失或值错误 key=" << i);
+    }
+    for (uint64_t i = 10001; i < 12048; i += 2) {
+        HNode *hit = lookup_key(guard.map, i, hash_u64(i));
+        CHECK_TRUE(kCase, hit != nullptr && container_of(hit, KVNode, node)->val == i + 1,
+                   "稀疏迁移后新键丢失或值错误 key=" << i);
+    }
+    CHECK_TRUE(kCase, hm_size(&guard.map) == kKeep + 1024,
+               "最终元素总数不匹配，预期=" << (kKeep + 1024) << "，实际=" << hm_size(&guard.map));
+    std::cout << "[PASS] " << kCase << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -372,10 +418,11 @@ int main() {
         test_basic_and_collisions();
         test_progressive_rehash_and_foreach();
         test_clear_and_reuse();
+        test_sparse_rehash_empty_visits();
     } catch (const TestFailure &ex) {
         std::cerr << ex.message << "\n";
         return 1;
     }
-    std::cout << "=== test_hashtable 全部通过！ ===\n";
+    std::cout << "=== test_hashtable 全部 5 组用例通过！ ===\n";
     return 0;
 }

@@ -94,12 +94,17 @@ bool collect_entry(HNode *node, void *arg) {
     return true;
 }
 
-// hm_foreach 回调：用于 keys 命令，将每个节点的 key 序列化写入响应 Buffer
+// hm_foreach 回调上下文：用于 keys 命令在载荷超过 k_max_msg 时提前止损，避免内存飙峰
+struct KeysCtx {
+    Buffer &out;
+    size_t start_size = 0;
+};
+
 bool cb_keys(HNode *node, void *arg) {
-    Buffer &out = *static_cast<Buffer *>(arg);
+    auto *ctx = static_cast<KeysCtx *>(arg);
     const std::string &key = container_of(node, Entry, node)->key;
-    out_str(out, key);
-    return true;
+    out_str(ctx->out, key);
+    return (ctx->out.size() - ctx->start_size) <= k_max_msg;
 }
 
 // 按节点指针自身判等（供 TTL 过期清理直接按已知 Entry::node 摘除，免去重新比较字符串）
@@ -107,11 +112,8 @@ bool hnode_same(HNode *lhs, HNode *rhs) {
     return lhs == rhs;
 }
 
-// 同步释放单个 Entry（若为 ZSet 需先清空双索引与全部 ZNode）
+// 同步释放单个 Entry（若持有 ZSetPtr，自定义删除器会自动清空双索引并释放内存）
 void entry_del_sync(Entry *ent) {
-    if (ent->type == T_ZSET) {
-        zset_clear(&ent->zset);
-    }
     delete ent;
 }
 
@@ -138,8 +140,8 @@ void entry_del_func(void *arg) {
 //   3. 其余小对象直接在主线程同步销毁。
 void entry_del(std::vector<HeapItem> &heap, ThreadPool &tp, Entry *ent) {
     entry_set_ttl(heap, ent, -1);
-    const bool is_large =
-        ent->type == T_ZSET && hm_size(&ent->zset.hmap) > k_large_container_size;
+    const auto *zp = std::get_if<ZSetPtr>(&ent->val);
+    const bool is_large = zp && *zp && hm_size(&(*zp)->hmap) > k_large_container_size;
     if (is_large) {
         thread_pool_queue(&tp, &entry_del_func, ent);
     } else {
@@ -186,11 +188,12 @@ bool expect_zset(HMap &db, std::string_view key, Buffer &out, ZSet *&out_zset) {
         return true;
     }
     Entry *ent = container_of(node, Entry, node);
-    if (ent->type != T_ZSET) {
+    auto *zp = std::get_if<ZSetPtr>(&ent->val);
+    if (!zp || !*zp) {
         out_err(out, ERR_BAD_TYP, "expect zset.");
         return false;
     }
-    out_zset = &ent->zset;
+    out_zset = zp->get();
     return true;
 }
 
@@ -204,28 +207,30 @@ void do_get(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
         return;
     }
     const Entry *ent = container_of(node, Entry, node);
-    if (ent->type != T_STR) {
+    const auto *sp = std::get_if<std::string>(&ent->val);
+    if (!sp) {
         out_err(out, ERR_BAD_TYP, "not a string value.");
         return;
     }
-    out_str(out, ent->str);
+    out_str(out, *sp);
 }
 
 void do_set(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     LookupKey lk = make_lookup_key(cmd[1]);
     if (HNode *node = hm_lookup(&db, &lk.node, &entry_eq)) {
         Entry *ent = container_of(node, Entry, node);
-        if (ent->type != T_STR) {
+        auto *sp = std::get_if<std::string>(&ent->val);
+        if (!sp) {
             out_err(out, ERR_BAD_TYP, "a non-string value exists.");
             return;
         }
-        assign_sv(ent->str, cmd[2]);
+        assign_sv(*sp, cmd[2]);
     } else {
         Entry *ent = new Entry();
         assign_sv(ent->key, cmd[1]);
         ent->node.hcode = lk.node.hcode;
-        ent->type = T_STR;
-        assign_sv(ent->str, cmd[2]);
+        auto &s = ent->val.emplace<std::string>();
+        assign_sv(s, cmd[2]);
         hm_insert(&db, &ent->node);
     }
     out_nil(out);
@@ -246,8 +251,9 @@ void do_del(HMap &db,
 }
 
 void do_keys(HMap &db, Buffer &out) {
+    KeysCtx ctx{out, out.size()};
     out_arr(out, static_cast<uint32_t>(hm_size(&db)));
-    hm_foreach(&db, &cb_keys, &out);
+    hm_foreach(&db, &cb_keys, &ctx);
 }
 
 // zadd <key> <score> <name>
@@ -259,22 +265,25 @@ void do_zadd(HMap &db, const std::vector<std::string_view> &cmd, Buffer &out) {
     }
     LookupKey lk = make_lookup_key(cmd[1]);
     HNode *node = hm_lookup(&db, &lk.node, &entry_eq);
-    Entry *ent = nullptr;
+    ZSet *zset = nullptr;
     if (!node) {
-        ent = new Entry();
+        Entry *ent = new Entry();
         assign_sv(ent->key, cmd[1]);
         ent->node.hcode = lk.node.hcode;
-        ent->type = T_ZSET;
+        auto &zp = ent->val.emplace<ZSetPtr>(new ZSet());
         hm_insert(&db, &ent->node);
+        zset = zp.get();
     } else {
-        ent = container_of(node, Entry, node);
-        if (ent->type != T_ZSET) {
+        Entry *ent = container_of(node, Entry, node);
+        auto *zp = std::get_if<ZSetPtr>(&ent->val);
+        if (!zp || !*zp) {
             out_err(out, ERR_BAD_TYP, "expect zset.");
             return;
         }
+        zset = zp->get();
     }
     const std::string_view name = cmd[3];
-    const bool added = zset_insert(&ent->zset, name.data(), name.size(), score);
+    const bool added = zset_insert(zset, name.data(), name.size(), score);
     out_int(out, added ? 1 : 0);
 }
 
@@ -435,19 +444,29 @@ void KVStore::do_request_v1(const std::vector<std::string_view> &cmd, Response &
             out.status = RES_NX;
             return;
         }
-        const std::string &val = container_of(node, Entry, node)->str;
-        out.data.assign(val.begin(), val.end());
+        const auto *sp = std::get_if<std::string>(&container_of(node, Entry, node)->val);
+        if (!sp) {
+            out.status = RES_ERR;
+            return;
+        }
+        out.data.assign(sp->begin(), sp->end());
         out.status = RES_OK;
     } else if (cmd.size() == 3 && cmd[0] == "set") {
         LookupKey lk = make_lookup_key(cmd[1]);
         if (HNode *node = hm_lookup(&db_, &lk.node, &entry_eq)) {
-            assign_sv(container_of(node, Entry, node)->str, cmd[2]); // 已存在：复用容量覆盖 value
+            Entry *ent = container_of(node, Entry, node);
+            auto *sp = std::get_if<std::string>(&ent->val);
+            if (!sp) {
+                out.status = RES_ERR;
+                return;
+            }
+            assign_sv(*sp, cmd[2]); // 已存在：复用容量覆盖 value
         } else {
-            Entry *ent = new Entry();                                // 不存在：新建 Entry 并插入
+            Entry *ent = new Entry(); // 不存在：新建 Entry 并插入
             assign_sv(ent->key, cmd[1]);
             ent->node.hcode = lk.node.hcode;
-            ent->type = T_STR;
-            assign_sv(ent->str, cmd[2]);
+            auto &s = ent->val.emplace<std::string>();
+            assign_sv(s, cmd[2]);
             hm_insert(&db_, &ent->node);
         }
         out.status = RES_OK;
@@ -494,29 +513,66 @@ void KVStore::do_request(const std::vector<std::string_view> &cmd, Buffer &out) 
     // [Ch.14 TODO] 大容器异步销毁联动：
     //   - 将 del 与 TTL 过期删除统一收敛到 entry_del(Entry *ent)，超过 k_large_container_size 的
     //     ZSet 自动投递给 thread_pool_ 后台释放。
-    if (cmd.size() == 2 && cmd[0] == "get") {
-        do_get(db_, cmd, out);
-    } else if (cmd.size() == 3 && cmd[0] == "set") {
-        do_set(db_, cmd, out);
-    } else if (cmd.size() == 2 && cmd[0] == "del") {
-        do_del(db_, heap_, thread_pool_, cmd, out);
-    } else if (cmd.size() == 1 && cmd[0] == "keys") {
-        do_keys(db_, out);
-    } else if (cmd.size() == 4 && cmd[0] == "zadd") {
-        do_zadd(db_, cmd, out);
-    } else if (cmd.size() == 3 && cmd[0] == "zrem") {
-        do_zrem(db_, cmd, out);
-    } else if (cmd.size() == 3 && cmd[0] == "zscore") {
-        do_zscore(db_, cmd, out);
-    } else if (cmd.size() == 6 && cmd[0] == "zquery") {
-        do_zquery(db_, cmd, out);
-    } else if (cmd.size() == 3 && cmd[0] == "pexpire") {
-        do_expire(db_, heap_, cmd, out);
-    } else if (cmd.size() == 2 && cmd[0] == "pttl") {
-        do_ttl(db_, heap_, cmd, out);
-    } else {
+    // Stage 3：按命令长度与首字符快速分流，避免逐条线性字符串比较
+    if (cmd.empty()) {
         out_err(out, ERR_UNKNOWN, "unknown command.");
+        return;
     }
+    const std::string_view op = cmd[0];
+    const size_t argc = cmd.size();
+    switch (op.size()) {
+    case 3:
+        if (argc == 2 && op == "get") {
+            do_get(db_, cmd, out);
+            return;
+        }
+        if (argc == 3 && op == "set") {
+            do_set(db_, cmd, out);
+            return;
+        }
+        if (argc == 2 && op == "del") {
+            do_del(db_, heap_, thread_pool_, cmd, out);
+            return;
+        }
+        break;
+    case 4:
+        if (argc == 1 && op == "keys") {
+            do_keys(db_, out);
+            return;
+        }
+        if (argc == 4 && op == "zadd") {
+            do_zadd(db_, cmd, out);
+            return;
+        }
+        if (argc == 3 && op == "zrem") {
+            do_zrem(db_, cmd, out);
+            return;
+        }
+        if (argc == 2 && op == "pttl") {
+            do_ttl(db_, heap_, cmd, out);
+            return;
+        }
+        break;
+    case 6:
+        if (argc == 3 && op == "zscore") {
+            do_zscore(db_, cmd, out);
+            return;
+        }
+        if (argc == 6 && op == "zquery") {
+            do_zquery(db_, cmd, out);
+            return;
+        }
+        break;
+    case 7:
+        if (argc == 3 && op == "pexpire") {
+            do_expire(db_, heap_, cmd, out);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    out_err(out, ERR_UNKNOWN, "unknown command.");
 }
 
 int32_t KVStore::next_ttl_ms(uint64_t now_ms) const {

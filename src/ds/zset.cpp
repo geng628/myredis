@@ -79,6 +79,11 @@ bool hcmp(HNode *node, HNode *key) {
     return znode->len == 0 || std::memcmp(znode->name, hkey->name, znode->len) == 0;
 }
 
+// 按节点指针自身判等（供 zset_delete 直接按已知 ZNode::hmap 摘除，免去 memcmp）
+bool hnode_same(HNode *lhs, HNode *rhs) {
+    return lhs == rhs;
+}
+
 // 全序比较：先比较 score，同分时按字节序比较 name（前缀相同时短者在前）
 bool zless(AVLNode *lhs, double score, const char *name, size_t len) {
     const ZNode *zl = container_of(lhs, ZNode, tree);
@@ -157,13 +162,10 @@ ZNode *zset_lookup(ZSet *zset, const char *name, size_t len) {
 }
 
 void zset_delete(ZSet *zset, ZNode *node) {
-    // 先从双索引（HMap + AVL）摘除，再释放内存
-    HKey key;
-    key.node.hcode = node->hmap.hcode;
-    key.name = node->name;
-    key.len = node->len;
-    HNode *found = hm_delete(&zset->hmap, &key.node, &hcmp);
+    // 先从双索引（HMap + AVL）摘除，再释放内存（直接按指针判等摘除，省去 memcmp）
+    HNode *found = hm_delete(&zset->hmap, &node->hmap, &hnode_same);
     assert(found == &node->hmap);
+    (void)found; // 消除 Release (-DNDEBUG) 下 -Wunused-variable 告警
 
     zset->root = avl_del(&node->tree);
     znode_del(node);

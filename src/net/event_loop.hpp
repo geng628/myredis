@@ -94,4 +94,7 @@ private:
     // 每次连接活跃时将其移动到链表尾部，因此链表天然按 last_active_ms 升序排列——
     // 队头（idle_list_.next）永远是最久未活跃的连接，检查超时仅需 O(1)
     DList idle_list_{};
+
+    // Stage 3 时钟缓存：每轮 Poller::wait() 返回后刷新一次，避免热循环中反复调用 clock_gettime
+    uint64_t now_ms_ = 0;
 };

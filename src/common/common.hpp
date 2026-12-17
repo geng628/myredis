@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 
 // ============================================================================
@@ -36,17 +37,39 @@ constexpr size_t k_large_container_size = 1000;
 #define container_of(ptr, T, member) \
     ((T *)((char *)(ptr) - offsetof(T, member)))
 
-// FNV-1a 风格字符串哈希函数（Ch.8 哈希表 / Ch.11 有序集合使用）
+// Stage 3：64 位 8 字节分块哈希函数（MurmurHash64A 风格，纯 ISO C++17）
 //
-// 说明：
-//   - 0x811C9DC5u 为 FNV-1a 32 位偏移基数（offset basis），0x01000193u 为 FNV 质数（prime）；
-//   - 属于非加密高速哈希，按字节滚动混合后分布均匀，计算开销极低（与教程原版逐行一致）；
-//   - 返回 uint64_t 便于在 HNode::hcode 中统一存储，查找时先比 hcode 再做字节串比较以加速过滤。
-inline uint64_t str_hash(const uint8_t *data, size_t len) {
-    uint32_t h = 0x811C9DC5u;
-    for (size_t i = 0; i < len; ++i) {
-        h = (h + data[i]) * 0x01000193u;
+// 相比 Stage 0-2 的 32 位逐字节 FNV-1a 风格哈希：
+//   - 每次通过 memcpy 读取 8 字节块并混合，32 字节 key 循环次数从 32 次骤降至 4 次；
+//   - 64 位输出雪崩特性更好、碰撞率极低；
+//   - len == 0 时跳过 memcpy，完全兼容 data == nullptr（UBSan 零告警）。
+inline uint64_t str_hash(const uint8_t *data, size_t len) noexcept {
+    constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
+    constexpr int kRot = 47;
+    uint64_t h = 0x8445d61a4e774912ULL ^ (static_cast<uint64_t>(len) * kMul);
+
+    const size_t nblocks = len / 8;
+    for (size_t i = 0; i < nblocks; ++i) {
+        uint64_t k = 0;
+        std::memcpy(&k, data + i * 8, 8);
+        k *= kMul;
+        k ^= k >> kRot;
+        k *= kMul;
+        h ^= k;
+        h *= kMul;
     }
+
+    const size_t rem_len = len & 7u;
+    if (rem_len != 0) {
+        uint64_t rem = 0;
+        std::memcpy(&rem, data + nblocks * 8, rem_len);
+        h ^= rem;
+        h *= kMul;
+    }
+
+    h ^= h >> kRot;
+    h *= kMul;
+    h ^= h >> kRot;
     return h;
 }
 

@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "common/buffer.hpp"
@@ -30,23 +32,41 @@
 //     移交给后台线程池释放，兼顾了单线程简洁性与长尾延迟平滑。
 // ============================================================================
 
-// Entry 内部存储的值类型标识（Ch.11 引入多数据类型后用于防止对字符串执行 ZSet 命令等类型误用）
+// Entry 内部存储的值类型标识（数值与 Entry::val 的 std::variant 下标严格一致）
 enum EntryType : uint32_t {
-    T_INIT = 0, // 刚分配尚未赋予具体类型的初始占位状态
-    T_STR = 1,  // 字符串类型（使用 Entry::str 字段）
-    T_ZSET = 2, // 有序集合类型（使用 Entry::zset 字段）
+    T_INIT = 0, // 刚分配尚未赋予具体类型的初始占位状态（std::monostate）
+    T_STR = 1,  // 字符串类型（std::string）
+    T_ZSET = 2, // 有序集合类型（ZSetPtr）
 };
+static_assert(T_INIT == 0 && T_STR == 1 && T_ZSET == 2,
+              "EntryType 枚举值必须与 Entry::val 的 variant 下标一致");
 
-// 主哈希表 db_ 中存放的单个键值宿主对象
-// 说明：嵌入侵入式 HNode，同时自带 heap_idx 供 TTL 最小堆通过 HeapItem::ref 反向回写与 container_of 定位
-struct Entry {
-    HNode node;                                // 侵入式哈希表节点（Ch.8）
-    std::string key;                           // 键名
-    uint32_t type = T_INIT;                    // 值类型：T_STR 或 T_ZSET（Ch.11）
-    std::string str;                           // 字符串值（Ch.8）
-    ZSet zset;                                 // 有序集合值（Ch.11）
-    size_t heap_idx = static_cast<size_t>(-1); // 在 TTL 最小堆中的下标；-1 表示永不过期（Ch.13）
+// ZSet 自定义删除器：自动清空双索引并释放堆上的 ZSet
+struct ZSetDeleter {
+    void operator()(ZSet *z) const noexcept {
+        if (z) {
+            zset_clear(z);
+            delete z;
+        }
+    }
 };
+using ZSetPtr = std::unique_ptr<ZSet, ZSetDeleter>;
+
+// 主哈希表 db_ 中存放的单个键值宿主对象（Stage 3 内存瘦身：144B -> 80B）
+// 说明：
+//   - HNode 置于首成员，满足侵入式 container_of 反推宿主指针；
+//   - 使用 std::variant 按需存放 std::string 或 ZSetPtr，避免每个纯字符串键白占 64B 空 ZSet。
+struct Entry {
+    HNode node;                                             // 16B：侵入式哈希表节点（Ch.8）
+    std::string key;                                        // 24B（libc++）：键名
+    size_t heap_idx = static_cast<size_t>(-1);              // 8B：在 TTL 最小堆中的下标；-1 表示永不过期（Ch.13）
+    std::variant<std::monostate, std::string, ZSetPtr> val; // 32B：按需存字符串或 ZSet 指针
+
+    uint32_t type() const noexcept {
+        return static_cast<uint32_t>(val.index());
+    }
+};
+static_assert(sizeof(Entry) <= 96, "Entry 体积应控制在 96 字节以内（单条 128B 缓存行）");
 
 class KVStore {
 public:

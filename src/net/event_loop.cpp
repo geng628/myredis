@@ -167,6 +167,7 @@ bool EventLoop::init() {
         return false;
     }
     listen_watched_ = kPollRead;
+    now_ms_ = get_monotonic_msec();
 
     return true;
 }
@@ -201,6 +202,7 @@ void EventLoop::run() {
 
     // 复用就绪事件数组，不再每轮全量遍历 fd2conn_
     std::vector<FiredEvent> fired_events;
+    now_ms_ = get_monotonic_msec();
 
     while (!stop_requested_) {
         // 1. 阻塞等待活跃 fd 就绪，或直到最近一个定时器到期（timeout_ms == -1 表示无限等待）
@@ -210,6 +212,8 @@ void EventLoop::run() {
             std::fprintf(stderr, "[net] %s wait() 发生错误: %s\n", poller_.backend_name(), std::strerror(errno));
             break;
         }
+        // 每轮唤醒后统一刷新一次时钟缓存，供本轮所有连接活跃时间与定时清理共用
+        now_ms_ = get_monotonic_msec();
 
         if (stop_requested_) {
             drain_wakeup_pipe();
@@ -238,8 +242,8 @@ void EventLoop::run() {
                 continue;
             }
 
-            // 刷新该连接最近活跃时间，并将其移至空闲链表尾部（Ch.12 钩子）
-            conn->last_active_ms = get_monotonic_msec();
+            // 刷新该连接最近活跃时间，并将其移至空闲链表尾部（复用本轮缓存时钟）
+            conn->last_active_ms = now_ms_;
             dlist_detach(&conn->idle_node);
             dlist_insert_before(&idle_list_, &conn->idle_node);
 
@@ -341,7 +345,7 @@ void EventLoop::handle_accept() {
         conn->want_read = true;
         conn->want_write = false;
         conn->want_close = false;
-        conn->last_active_ms = get_monotonic_msec();
+        conn->last_active_ms = now_ms_;
         // 新连接挂入空闲链表尾部（Ch.12 钩子）
         dlist_insert_before(&idle_list_, &conn->idle_node);
 
@@ -479,7 +483,7 @@ void EventLoop::conn_destroy(Conn *conn) {
 }
 
 int32_t EventLoop::next_timer_ms() const {
-    const uint64_t now_ms = get_monotonic_msec();
+    const uint64_t now_ms = now_ms_;
     uint64_t next_ms = static_cast<uint64_t>(-1);
 
     // Ch.12 空闲连接超时：队头 idle_list_.next 是最久未活跃的连接，其到期时刻即为最早空闲超时时刻
@@ -511,7 +515,7 @@ int32_t EventLoop::next_timer_ms() const {
 }
 
 void EventLoop::process_timers() {
-    const uint64_t now_ms = get_monotonic_msec();
+    const uint64_t now_ms = now_ms_;
 
     // Ch.12 清理超时空闲连接：链表按 last_active_ms 升序排列，遇到首个未到期节点即可提前终止
     while (!dlist_empty(&idle_list_)) {
