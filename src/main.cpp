@@ -14,11 +14,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include "common/common.hpp"
 #include "net/event_loop.hpp"
 #include "protocol/binary_protocol.hpp"
+#include "protocol/resp_protocol.hpp"
 #include "storage/kv_store.hpp"
 
 namespace {
@@ -49,6 +51,7 @@ void print_usage(const char *prog) {
         "  --port <port>             监听端口，范围 1-65535（默认：1234）\n"
         "  --idle-timeout-ms <ms>    空闲连接超时毫秒数（默认：%llu，Ch.12 生效）\n"
         "  --io-threads <N>          总 I/O 线程数（含主线程，范围 1-64，默认：1）\n"
+        "  --protocol <name>         通信协议：binary 或 resp（默认：binary）\n"
         "  -h, --help                显示本帮助信息\n",
         prog,
         static_cast<unsigned long long>(k_default_idle_timeout_ms));
@@ -95,6 +98,7 @@ bool register_signal_handlers() {
 
 int main(int argc, char **argv) {
     ServerConfig config;
+    std::string protocol_name = "binary";
 
     // 1. 解析命令行配置参数并做合法性校验
     for (int i = 1; i < argc; ++i) {
@@ -151,6 +155,20 @@ int main(int argc, char **argv) {
             config.io_threads = static_cast<size_t>(threads_val);
             continue;
         }
+        if (arg == "--protocol") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[myredis] 错误：--protocol 缺少参数值\n");
+                return 1;
+            }
+            protocol_name = argv[++i];
+            if (protocol_name != "binary" && protocol_name != "resp" && protocol_name != "resp2") {
+                std::fprintf(stderr,
+                             "[myredis] 错误：无效协议 '%s'（仅支持 binary 或 resp）\n",
+                             protocol_name.c_str());
+                return 1;
+            }
+            continue;
+        }
 
         std::fprintf(stderr, "[myredis] 错误：未知参数 '%s'（使用 --help 查看帮助）\n", arg.c_str());
         return 1;
@@ -161,8 +179,13 @@ int main(int argc, char **argv) {
     //    再析构 protocol，最后析构 store（清理键值与线程池），彻底避免悬空引用。
     //    后续若扩展 RESP2 协议，只需把 BinaryProtocol 替换为 RespProtocol 即可。
     KVStore store;
-    BinaryProtocol protocol;
-    EventLoop loop(config, protocol, store);
+    std::unique_ptr<IProtocol> protocol;
+    if (protocol_name == "resp" || protocol_name == "resp2") {
+        protocol = std::make_unique<RespProtocol>();
+    } else {
+        protocol = std::make_unique<BinaryProtocol>();
+    }
+    EventLoop loop(config, *protocol, store);
 
     // 3. 初始化监听 socket（socket -> SO_REUSEADDR -> bind -> nonblock -> listen）
     if (!loop.init()) {
@@ -182,7 +205,7 @@ int main(int argc, char **argv) {
     std::printf("[myredis] listening on %s:%u (protocol=%s, poller=%s, io_threads=%zu, idle_timeout_ms=%llu)\n",
                 config.host.c_str(),
                 static_cast<unsigned>(config.port),
-                protocol.name(),
+                protocol->name(),
                 loop.poller_name(),
                 loop.io_threads(),
                 static_cast<unsigned long long>(config.idle_timeout_ms));

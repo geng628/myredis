@@ -62,6 +62,7 @@ add_library(myredis_core STATIC
     src/net/io_thread_pool.cpp
     src/net/event_loop.cpp
     src/protocol/binary_protocol.cpp
+    src/protocol/resp_protocol.cpp
     src/ds/hashtable.cpp
     src/ds/avl.cpp
     src/ds/zset.cpp
@@ -103,6 +104,7 @@ function(add_unit_test target_name source_file)
 endfunction()
 
 add_unit_test(test_buffer      tests/unit/test_buffer.cpp)
+add_unit_test(test_resp        tests/unit/test_resp.cpp)
 add_unit_test(test_poller      tests/unit/test_poller.cpp)
 add_unit_test(test_io_threads  tests/unit/test_io_threads.cpp)
 add_unit_test(test_hashtable   tests/unit/test_hashtable.cpp)

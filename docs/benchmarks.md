@@ -385,4 +385,8 @@ python3 tests/run_bench.py --server ./build-release/server --bench ./build-relea
 - ~~**Stage 2**：跨平台 `Poller` 抽象（macOS `kqueue` / Linux `epoll`），重点消灭 `poll` 热点并验证 `idle=500` 场景恢复~~ ✅ 已完成
 - ~~**Stage 3**：`Entry` 内存瘦身（`tagged union` / `variant`）+ 哈希表空桶扫描上限与负载因子对照实验（`1/2/4/8`）+ 时钟缓存 + 顺手修复 `zset.cpp:165` Release 告警~~ ✅ 已完成
 - ~~**Stage 4**（原第 5 步）：Redis 6.0 风格多线程 I/O 扩展（并行读写 + 单线程无锁执行）~~ ✅ 已完成
-- **Stage 5**（原第 4 步）：RESP2 协议适配与 `redis-cli` / `redis-benchmark` 对标
+- ~~**Stage 5**（原第 4 步）：RESP2 协议适配与 `redis-cli` / `redis-benchmark` 对标~~ ✅ 协议适配已完成（待后续安装 `redis-cli` / `redis-benchmark` 后补做对标压测）
+  - 通过 `RespProtocol`（[`src/protocol/resp_protocol.{hpp,cpp}`](file:///Users/crane/myredis/src/protocol/resp_protocol.hpp)）内部 TLV 线性转译接入 `--protocol resp`（默认仍为 `binary`），**未修改** `KVStore`、`EventLoop` 与 `BinaryProtocol`。
+  - 支持 Multi-Bulk 与 Inline 行命令、命令名大小写不敏感、二进制安全、逐字节半包/Pipeline、常用握手命令（`PING`/`ECHO`/`COMMAND`/`HELLO`/`CLIENT`/`SELECT`/`QUIT`）、`KEYS *` 与 `-WRONGTYPE` 错误映射。
+  - 验证：Mac（Apple Clang Release/ASan）与 Linux（GCC 16 Release/ASan、Clang 23 Release）**全部 5 套 0 错误、0 警告**；双端 `ctest` **9/9 通过**（新增 `test_resp`）；`tests/test_resp.py` 5/5 组在 Mac 及 Linux（`T=1`/`T=4`/ASan 多线程）全通过；默认 `binary` 协议 `Ch.9/11/12/13/14` 回归全通过。
+  - 注：当前两台测试机均未安装 `redis-cli` / `redis-benchmark` / `redis-server`，暂未执行与真 Redis 的同口径对标压测。
